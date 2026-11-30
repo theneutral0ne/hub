@@ -17,7 +17,7 @@ local ChestSession = Environment.BeyondNenChestSession or {}
 Environment.BeyondNenChestSession = ChestSession
 local MeditationSession = Environment.BeyondNenMeditationSession or {}
 Environment.BeyondNenMeditationSession = MeditationSession
-local Preferences = Previous and {Range = Previous.RangeUnit == "Studs" and Previous.Range or 40, Depth = Previous.Depth, SelectedQuest = Previous.SelectedQuest, SelectedOres = Previous.SelectedOres or Previous.SelectedOre}
+local Preferences = Previous and {Range = Previous.RangeUnit == "Studs" and Previous.Range or 40, Depth = Previous.Depth, SelectedQuest = Previous.SelectedQuest, SelectedOres = Previous.SelectedOres or Previous.SelectedOre, AutoRoll = Previous.AutoRoll}
 if Previous then
 	Previous:Destroy()
 end
@@ -28,6 +28,9 @@ if not Preferences and type(readfile) == "function" then
 		local Decoded, Data = pcall(HttpService.JSONDecode, HttpService, Source)
 		if Decoded and type(Data) == "table" then
 			Preferences = {}
+			if type(Data.AutoRoll) == "boolean" then
+				Preferences.AutoRoll = Data.AutoRoll
+			end
 			if type(Data.Range) == "number" and Data.Range == Data.Range and math.abs(Data.Range) < math.huge then
 				Preferences.Range = math.clamp(math.round(Data.Range), 1, 100)
 			end
@@ -49,11 +52,13 @@ if Environment.BeyondNenBareAura then
 	Environment.BeyondNenBareAura.Enabled = false
 end
 local Suite = {
-	Version = "2026-11-30.47",
+	Version = "2026-11-30.48",
 	Flags = {Aura = false, Pvp = false, Farm = false, Boss = false, Ore = false, Chest = false, Meditate = false, Merchant = false},
 	Range = Preferences and Preferences.Range or 40,
 	RangeUnit = "Studs",
 	Depth = Preferences and Preferences.Depth or 6.5,
+	AutoRoll = not Preferences or Preferences.AutoRoll ~= false,
+	HasCrazySlots = false,
 	SelectedQuest = Preferences and Preferences.SelectedQuest or "Automatic",
 	SelectedOres = {},
 	OreOptions = {"All ores", "Aluminium", "Charged Crystal", "Frost Stone", "Gold", "Iron", "Lime Stone", "Nen Crystal", "Ocean Crystal", "Refined Stone", "Ruby"},
@@ -223,7 +228,7 @@ function Suite.SaveSettings(Self)
 		return
 	end
 	local Saved, Failure = pcall(function()
-		writefile(SettingsFile, HttpService:JSONEncode({Range = Self.Range, Depth = Self.Depth, SelectedQuest = Self.SelectedQuest, SelectedOres = Self.SelectedOres}))
+		writefile(SettingsFile, HttpService:JSONEncode({Range = Self.Range, Depth = Self.Depth, SelectedQuest = Self.SelectedQuest, SelectedOres = Self.SelectedOres, AutoRoll = Self.AutoRoll}))
 	end)
 	Self.SettingsStatus = Saved and "Settings saved" or "Settings save failed: " .. tostring(Failure)
 end
@@ -291,6 +296,9 @@ function Suite.Destroy(Self)
 	table.clear(Self.OreConnections)
 	if Self.QuestConnection then
 		Self.QuestConnection:Disconnect()
+	end
+	if Self.InventoryConnection then
+		Self.InventoryConnection:Disconnect()
 	end
 	if Self.MerchantGui then
 		Self.MerchantGui:Destroy()
@@ -1326,6 +1334,23 @@ function Suite.Step(Self)
 				Self.NextQuest = math.min(Self.NextQuest, os.clock() + 0.25)
 			end
 		end)
+		if Self.InventoryConnection then
+			Self.InventoryConnection:Disconnect()
+		end
+		local function UpdateRollOwnership(Inventory)
+			if Self.Dead or Self.Slot ~= Slot then
+				return
+			end
+			Self.HasCrazySlots = false
+			for _, Entry in Inventory or {} do
+				if type(Entry) == "table" and tonumber(Entry.item_id) == 24 and (tonumber(Entry.quantity) or 1) > 0 then
+					Self.HasCrazySlots = true
+					break
+				end
+			end
+		end
+		Self.InventoryConnection = Self.Native.Data.listen(Slot, "PlayerData", "Inventory"):Connect(UpdateRollOwnership)
+		UpdateRollOwnership(Self.Native.Data.get(Slot, "PlayerData", "Inventory"))
 	end
 	if GuiService.MenuIsOpen or UserInputService:GetFocusedTextBox() then
 		Self.Status = "Paused while a menu or text field is open"
@@ -1461,7 +1486,7 @@ function Suite.AttackStep(Self)
 		if os.clock() < (Self.RollUntil or 0) or Character:HasTag("UsingSkill") then
 			return
 		end
-		if os.clock() >= (Self.NextRoll or 0) and not Self.MiningSession.Owner and Character:GetAttribute("Mining") ~= true and os.clock() >= (Self.SwapUntil or 0) and not Self.Native.ToolSwapGate.Locked(Character, workspace:GetServerTimeNow()) then
+		if Self.AutoRoll and os.clock() >= (Self.NextRoll or 0) and not Self.MiningSession.Owner and Character:GetAttribute("Mining") ~= true and os.clock() >= (Self.SwapUntil or 0) and not Self.Native.ToolSwapGate.Locked(Character, workspace:GetServerTimeNow()) then
 			Self.NextRoll = os.clock() + 1
 			if not Self.Native.RollButtons then
 				local Loaded, Buttons, Library = pcall(function()
@@ -1471,7 +1496,7 @@ function Suite.AttackStep(Self)
 					Self.Native.RollButtons, Self.Native.SkillLibrary = Buttons, Library
 				end
 			end
-			if Self.Dead or Self.Flags.Ore or Self.Flags.Chest or Self.Flags.Meditate or Self.MeditationSession.Owner or Player.Character ~= Character or Tool.Parent ~= Character or GuiService.MenuIsOpen or UserInputService:GetFocusedTextBox() then
+			if Self.Dead or not Self.AutoRoll or Self.Flags.Ore or Self.Flags.Chest or Self.Flags.Meditate or Self.MeditationSession.Owner or Player.Character ~= Character or Tool.Parent ~= Character or GuiService.MenuIsOpen or UserInputService:GetFocusedTextBox() then
 				return
 			end
 			local Main = Player.PlayerGui:FindFirstChild("Main")
@@ -1480,7 +1505,7 @@ function Suite.AttackStep(Self)
 			local Cooldown = Button and Button:FindFirstChild("CD")
 			if Self.Native.RollButtons and Button and not Button:GetAttribute("Locked") and Cooldown and not Cooldown.Visible then
 				local Loaded, Data = pcall(Self.Native.SkillLibrary.GetData, "Roulette", Character)
-				if Self.Dead or Self.Flags.Ore or Self.Flags.Chest or Self.Flags.Meditate or Self.MeditationSession.Owner or Player.Character ~= Character or Tool.Parent ~= Character or GuiService.MenuIsOpen or UserInputService:GetFocusedTextBox() or Self.MiningSession.Owner or Character:GetAttribute("Mining") == true then
+				if Self.Dead or not Self.AutoRoll or Self.Flags.Ore or Self.Flags.Chest or Self.Flags.Meditate or Self.MeditationSession.Owner or Player.Character ~= Character or Tool.Parent ~= Character or GuiService.MenuIsOpen or UserInputService:GetFocusedTextBox() or Self.MiningSession.Owner or Character:GetAttribute("Mining") == true then
 					return
 				end
 				if Loaded and Data and (not Data.Condition or Data.Condition(Character) ~= false) then
@@ -2546,6 +2571,11 @@ do
 				Ui.Controls.Range = Main:Slider("Attack range", {location = Suite, flag = "Range", min = 1, max = 100, default = Suite.Range, precise = true, decimals = 0, step = 1}, function()
 					Suite.SaveAt = os.clock() + 0.75
 				end)
+				Ui.Controls.AutoRoll = Main:Toggle("Auto roll Crazy Slots", {location = Suite, flag = "AutoRoll", default = Suite.AutoRoll}, function()
+					Suite.NextRoll = 0
+					Suite.SaveAt = os.clock() + 0.75
+				end)
+				Ui.Controls.AutoRoll:SetVisible(false)
 			elseif Key == "Farm" then
 				Ui.Controls.Quest = Main:Dropdown("Quest", {flag = "QuestChoice", list = {"Automatic"}}, function(Value)
 					local Id = Ui.QuestIds[Value] or "Automatic"
@@ -2622,7 +2652,7 @@ do
 		end)
 		Ui.Status = Main:Label("Waiting for native systems", {height = 80, textSize = 11})
 		Ui.SettingsStatus = Misc:Label(Suite.SettingsStatus, {height = 44, textSize = 11})
-		Misc:Label("Range, depth, quest and ore choices save automatically. Automation starts off on rejoin.", {height = 56, textSize = 11})
+		Misc:Label("Range, depth, quest, ore and auto-roll settings save. Farms and auras start off on rejoin.", {height = 56, textSize = 11})
 		Ui.Controls.Unload = Misc:Button("Unload", function()
 			Suite:Destroy()
 		end)
@@ -2761,6 +2791,9 @@ table.insert(Suite.Connections, RunService.Heartbeat:Connect(function()
 		return
 	end
 	NextUi = os.clock() + 0.15
+	if Ui.Controls.AutoRoll:GetVisible() ~= Suite.HasCrazySlots then
+		Ui.Controls.AutoRoll:SetVisible(Suite.HasCrazySlots)
+	end
 	if Suite.SaveAt and os.clock() >= Suite.SaveAt then
 		Suite:SaveSettings()
 	end
