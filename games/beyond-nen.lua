@@ -49,7 +49,7 @@ if Environment.BeyondNenBareAura then
 	Environment.BeyondNenBareAura.Enabled = false
 end
 local Suite = {
-	Version = "2026-11-30.46",
+	Version = "2026-11-30.47",
 	Flags = {Aura = false, Pvp = false, Farm = false, Boss = false, Ore = false, Chest = false, Meditate = false, Merchant = false},
 	Range = Preferences and Preferences.Range or 40,
 	RangeUnit = "Studs",
@@ -1672,7 +1672,7 @@ end
 
 function Suite.ChestStep(Self, Character, Root)
 	local Session = Self.ChestSession
-	if Self.ChestState or Session.Owner and Session.Owner ~= Self and Session.Owner.ChestState then
+	if Self.ChestState or Session.Pending or Session.Owner and Session.Owner ~= Self and Session.Owner.ChestState then
 		Self.Status = Session.Pending and "Auto Chest · waiting for " .. Session.Pending.Name .. " response; no duplicate request" or "Auto Chest · finishing the previous action"
 		return
 	end
@@ -1740,10 +1740,43 @@ function Suite.ChestStep(Self, Character, Root)
 		return
 	end
 	local State = {Character = Character, Root = Root, Slot = Self.Slot}
-	for Chest in Self.Chests do
-		if Chest.Parent and Chest:GetAttribute("Owner") == Player.UserId and not Self.ChestSeen[Chest] and (Chest:GetPivot().Position - Root.Position).Magnitude <= 12 then
-			State.Chest = Chest
-			break
+	if Session.Slot and Session.Slot ~= Self.Slot and (Session.Chest or Session.Placement) then
+		Self.Status = "Auto Chest · return to the original save slot to finish its chest"
+		return
+	end
+	if Session.Placement then
+		local Placement = Session.Placement
+		for Chest in Self.Chests do
+			if not Placement.Existing[Chest] and Chest.Parent and Chest:GetAttribute("Owner") == Player.UserId and Chest:GetAttribute("PickupItem") == Placement.Name and (Chest:GetPivot().Position - Placement.Position).Magnitude <= 10 and Self:ChestCount(Placement.Name) < Placement.Before then
+				Session.Chest = Chest
+				Session.Placement = nil
+				break
+			end
+		end
+		if Session.Placement then
+			Self.Status = "Auto Chest · waiting for the previous placement to replicate; no new chest"
+			return
+		end
+	end
+	if Session.Chest and Session.Chest.Parent then
+		if Session.Chest:GetAttribute("Owner") ~= Player.UserId or (Session.Chest:GetPivot().Position - Root.Position).Magnitude > 12 then
+			Self.Status = "Auto Chest · return to the current chest before opening another"
+			return
+		end
+		State.Chest = Session.Chest
+	else
+		Session.Chest = nil
+		local OpenId = Native.Claim and Native.Claim:GetOpenChestId()
+		for Chest in Self.Chests do
+			if Chest.Parent and Chest:GetAttribute("Owner") == Player.UserId and not Self.ChestSeen[Chest] and (Chest:GetPivot().Position - Root.Position).Magnitude <= 12 then
+				if not State.Chest or Chest == Session.OpenedChest then
+					State.Chest = Chest
+				end
+				if OpenId and OpenId == (Chest:GetAttribute("ChestId") or Chest:GetAttribute("Id")) then
+					State.Chest = Chest
+					break
+				end
+			end
 		end
 	end
 	if not State.Chest then
@@ -1768,6 +1801,8 @@ function Suite.ChestStep(Self, Character, Root)
 		end
 	end
 	Self.BeforeChest = Self.BeforeChest or {Character = Character, Slot = Self.Slot, Tool = Character:FindFirstChildOfClass("Tool")}
+	Session.Chest = State.Chest
+	Session.Slot = Self.Slot
 	Self.ChestState, Session.Owner = State, Self
 	task.spawn(function()
 		local Success, Failure = pcall(function()
@@ -1797,121 +1832,192 @@ function Suite.ChestStep(Self, Character, Root)
 				local Existing = table.clone(Self.Chests)
 				local Before = Self:ChestCount(State.Item.ItemName)
 				Self.Status = "Auto Chest · placing " .. State.Item.ItemName
-				assert(Self:ChestCall(State, Native.RF.PlaceChest, CFrame.new(Ground.Position)) ~= false, "Chest placement was declined")
+				Session.Placement = {Name = State.Item.ItemName, Before = Before, Position = Ground.Position, Existing = Existing}
+				local Accepted = Self:ChestCall(State, Native.RF.PlaceChest, CFrame.new(Ground.Position))
+				if Accepted == false then
+					Session.Placement = nil
+					error("Chest placement was declined")
+				end
 				assert(Self:ChestWait(State, 12, function()
 					for Chest in Self.Chests do
 						if not Existing[Chest] and Chest.Parent and Chest:GetAttribute("Owner") == Player.UserId and Chest:GetAttribute("PickupItem") == State.Item.ItemName and (Chest:GetPivot().Position - Ground.Position).Magnitude <= 10 then
 							State.Chest = Chest
+							Session.Chest = Chest
 							break
 						end
 					end
 					return State.Chest and Self:ChestCount(State.Item.ItemName) < Before
 				end), "Placement/consumption was not confirmed; no second chest was placed")
+				Session.Placement = nil
 			end
 			local Chest = State.Chest
-			State.Id = Self:ChestWait(State, 5, function() return Chest:GetAttribute("ChestId") or Chest:GetAttribute("Id") end)
+			assert(Chest.Parent, "Placed chest disappeared before opening")
+			State.Retry = true
+			State.Id = Self:ChestWait(State, 5, function()
+				if not Chest.Parent then
+					State.Retry = nil
+					error("Chest disappeared before its ID was confirmed; no repeat placement")
+				end
+				return Chest:GetAttribute("ChestId") or Chest:GetAttribute("Id")
+			end)
 			assert(type(State.Id) == "string", "Placed chest has no replicated ID")
 			if (Chest:GetAttribute("OwnerOpened") ~= true and Chest:GetAttribute("OpenedAt") == nil or not Chest:FindFirstChild("Items")) and Session.OpenedChest ~= Chest then
 				Self.Status = "Auto Chest · requesting opened contents"
 				local Accepted, Reason = Self:ChestCall(State, Native.RF.OpenChest, State.Id)
-				assert(Accepted, "OpenChest declined: " .. tostring(Reason or Accepted) .. "; no repeat placement")
+				assert(Accepted, "OpenChest declined: " .. tostring(Reason or Accepted) .. "; retrying the same chest")
 			end
 			local Items = Self:ChestWait(State, 12, function()
+				if not Chest.Parent then
+					State.Retry = nil
+				end
 				assert(Chest.Parent, "Chest disappeared before contents were confirmed; no repeat placement")
 				return (Chest:GetAttribute("OwnerOpened") == true or Chest:GetAttribute("OpenedAt") ~= nil) and Chest:FindFirstChild("Items")
 			end)
-			assert(Items, "OpenChest did not confirm opened state and contents; no repeat placement")
+			if not Items then
+				if Session.OpenedChest == Chest then
+					Session.OpenedChest = nil
+				end
+				error("Opened contents have not replicated; retrying the same chest")
+			end
+			State.Retry = nil
 			local Seen = {}
-			local QuietUntil = os.clock() + 0.75
-			repeat
-				Self:ChestCheck(State)
-				local Entry
-				for _, Candidate in Items:GetChildren() do
-					if not Seen[Candidate] then
-						Entry = Candidate
-						break
-					end
-				end
-				if not Entry then
-					task.wait(0.1)
-					continue
-				end
-				Seen[Entry] = true
-				local Name = Entry.Name
-				local Base = Native.Blessings.Parse(Name)
-				local Item = Native.Names[Base]
-				local Replacement = 0
-				while Item and not Self.ChestUnconfirmed[Name] and Chest.Parent and Entry.Parent == Items do
+			while true do
+				local QuietUntil = os.clock() + 0.75
+				repeat
 					Self:ChestCheck(State)
-					local Quantity = tonumber(Entry:GetAttribute("Quantity")) or 1
-					local Owned = Self:ChestCount(Name)
-					if Quantity <= 0 then
-						break
-					end
-					Self.Status = "Auto Chest · claiming " .. Name
-					local Claim = {Name = Name}
-					State.Claim = Claim
-					Self:ChestCall(State, Native.RF.TakeItem, State.Id, Name)
-					local Received = Self:ChestWait(State, 5, function()
-						local Remaining = Entry.Parent == Items and (tonumber(Entry:GetAttribute("Quantity")) or 1) or 0
-						return Remaining < Quantity and Self:ChestCount(Name) - Owned == Quantity - Remaining and Quantity - Remaining
-					end)
-					State.Claim = nil
-					if Received then
-						Replacement = math.max(0, Replacement - Received)
-						task.wait(0.2)
-						continue
-					end
-					local Remaining = Entry.Parent == Items and (tonumber(Entry:GetAttribute("Quantity")) or 1) or 0
-					if not Claim.Full or Replacement > 0 or Owned <= 0 or Owned % 1 ~= 0 or Quantity % 1 ~= 0 or Self:ChestCount(Name) ~= Owned or Remaining ~= Quantity then
-						Self.ChestUnconfirmed[Name] = true
-						warn("Auto Chest: transfer not confirmed for " .. Name .. "; inventory preserved, no sale for this item until toggled again")
-						break
-					end
-					local Needed = math.min(Quantity, Owned)
-					local Method = Native.OreSell.IsSellable(Base) and "sellItem" or Native.GearSell.IsSellable(Item) and "sellGear"
-					local Npcs = Self.Native.World:FindFirstChild("BetterDialogNpcs")
-					local Vendor = Npcs and Npcs:FindFirstChild(Method == "sellItem" and "Ores Merchant" or Native.GearSell.NpcName)
-					local VendorRoot = Vendor and Vendor:IsA("Model") and (Vendor:FindFirstChild("HumanoidRootPart") or Vendor.PrimaryPart)
-					local Nearby = VendorRoot and (VendorRoot.Position - Root.Position).Magnitude <= 16
-					if Method == "sellGear" and not Nearby then
-						local Store = Self.Native.World:FindFirstChild("MerchantStore")
-						for _, Merchant in Store and Store:GetChildren() or {} do
-							local Part = Merchant:IsA("Model") and (Merchant:FindFirstChild("HumanoidRootPart") or Merchant.PrimaryPart)
-							if Part and Merchant.Name ~= "Black Merchant" and (Part.Position - Root.Position).Magnitude <= 16 then
-								Nearby = true
-								break
-							end
+					local Entry
+					for _, Candidate in Items:GetChildren() do
+						if not Seen[Candidate] then
+							Entry = Candidate
+							break
 						end
 					end
-					if not Method or not Nearby then
-						Self.ChestUnconfirmed[Name] = true
-						break
+					if not Entry then
+						task.wait(0.1)
+						continue
 					end
-					Self.Status = "Auto Chest · selling " .. Needed .. " " .. Name .. " from server-confirmed full stack (" .. Owned .. ")"
-					Self:ChestCall(State, Native.MerchantRF[Method], Name, Needed)
-					Self:ChestWait(State, 5, function() return Self:ChestCount(Name) <= Owned - Needed end)
-					local After = Self:ChestCount(Name)
-					if After == Owned then
-						Self.ChestUnconfirmed[Name] = true
-						warn("Auto Chest: sale not confirmed for " .. Name .. "; skipping this item until toggled again")
-						break
+					Seen[Entry] = true
+					local Name = Entry.Name
+					local Base = Native.Blessings.Parse(Name)
+					local Item = Native.Names[Base]
+					local Replacement = 0
+					while Item and not Self.ChestUnconfirmed[Name] and Chest.Parent and Entry.Parent == Items do
+						Self:ChestCheck(State)
+						local Quantity = tonumber(Entry:GetAttribute("Quantity")) or 1
+						local Owned = Self:ChestCount(Name)
+						if Quantity <= 0 then
+							break
+						end
+						Self.Status = "Auto Chest · claiming " .. Name
+						local Claim = {Name = Name}
+						State.Claim = Claim
+						Self:ChestCall(State, Native.RF.TakeItem, State.Id, Name)
+						local Received = Self:ChestWait(State, 5, function()
+							local Remaining = Entry.Parent == Items and (tonumber(Entry:GetAttribute("Quantity")) or 1) or 0
+							return Remaining < Quantity and Self:ChestCount(Name) - Owned == Quantity - Remaining and Quantity - Remaining
+						end)
+						State.Claim = nil
+						if Received then
+							Replacement = math.max(0, Replacement - Received)
+							task.wait(0.2)
+							continue
+						end
+						local Remaining = Entry.Parent == Items and (tonumber(Entry:GetAttribute("Quantity")) or 1) or 0
+						if not Claim.Full or Replacement > 0 or Owned <= 0 or Owned % 1 ~= 0 or Quantity % 1 ~= 0 or Self:ChestCount(Name) ~= Owned or Remaining ~= Quantity then
+							Self.ChestUnconfirmed[Name] = true
+							warn("Auto Chest: transfer not confirmed for " .. Name .. "; inventory preserved, no sale for this item until toggled again")
+							break
+						end
+						local Needed = math.min(Quantity, Owned)
+						local Method = Native.OreSell.IsSellable(Base) and "sellItem" or Native.GearSell.IsSellable(Item) and "sellGear"
+						local Npcs = Self.Native.World:FindFirstChild("BetterDialogNpcs")
+						local Vendor = Npcs and Npcs:FindFirstChild(Method == "sellItem" and "Ores Merchant" or Native.GearSell.NpcName)
+						local VendorRoot = Vendor and Vendor:IsA("Model") and (Vendor:FindFirstChild("HumanoidRootPart") or Vendor.PrimaryPart)
+						local Nearby = VendorRoot and (VendorRoot.Position - Root.Position).Magnitude <= 16
+						if Method == "sellGear" and not Nearby then
+							local Store = Self.Native.World:FindFirstChild("MerchantStore")
+							for _, Merchant in Store and Store:GetChildren() or {} do
+								local Part = Merchant:IsA("Model") and (Merchant:FindFirstChild("HumanoidRootPart") or Merchant.PrimaryPart)
+								if Part and Merchant.Name ~= "Black Merchant" and (Part.Position - Root.Position).Magnitude <= 16 then
+									Nearby = true
+									break
+								end
+							end
+						end
+						if not Method or not Nearby then
+							Self.ChestUnconfirmed[Name] = true
+							break
+						end
+						Self.Status = "Auto Chest · selling " .. Needed .. " " .. Name .. " from server-confirmed full stack (" .. Owned .. ")"
+						Self:ChestCall(State, Native.MerchantRF[Method], Name, Needed)
+						Self:ChestWait(State, 5, function() return Self:ChestCount(Name) <= Owned - Needed end)
+						local After = Self:ChestCount(Name)
+						if After == Owned then
+							Self.ChestUnconfirmed[Name] = true
+							warn("Auto Chest: sale not confirmed for " .. Name .. "; skipping this item until toggled again")
+							break
+						end
+						assert(Owned - After == Needed, "Unexpected inventory change during sale; no repeated sale")
+						assert(Chest.Parent and Entry.Parent == Items, "Chest reward disappeared after sale")
+						Replacement = Needed
 					end
-					assert(Owned - After == Needed, "Unexpected inventory change during sale; no repeated sale")
-					assert(Chest.Parent and Entry.Parent == Items, "Chest reward disappeared after sale")
-					Replacement = Needed
+					QuietUntil = os.clock() + 0.75
+				until os.clock() >= QuietUntil
+				State.Retry = true
+				Self.Status = "Auto Chest · closing the current chest"
+				if Native.Claim and Native.Claim:GetOpenChestId() == State.Id then
+					Native.Claim:Close()
 				end
-				QuietUntil = os.clock() + 0.75
-			until os.clock() >= QuietUntil
+				local Closed = Self:ChestCall(State, Native.RF.CloseChest, State.Id)
+				assert(Closed ~= false or not Chest.Parent, "Chest close was declined; retrying the same chest")
+				local Unseen = false
+				for _, Entry in Items:GetChildren() do
+					if not Seen[Entry] then
+						Unseen = true
+						break
+					end
+				end
+				if Unseen then
+					State.Retry = nil
+					continue
+				end
+				if #Items:GetChildren() > 0 then
+					State.Retry = nil
+					break
+				end
+				Self.Status = "Auto Chest · waiting for the empty chest to finish; no new chest"
+				local Retired = Self:ChestWait(State, 12, function()
+					if not Chest.Parent or Chest:GetAttribute("Looted") == true then
+						return true
+					end
+					if #Items:GetChildren() > 0 then
+						return "More"
+					end
+				end)
+				assert(Retired, "Waiting for the empty chest to finish; no new chest")
+				State.Retry = nil
+				if Retired == true then
+					break
+				end
+			end
 			Self.ChestSeen[Chest] = true
+			if Session.Chest == Chest then
+				Session.Chest = nil
+				Session.Slot = nil
+			end
+			if Session.OpenedChest == Chest then
+				Session.OpenedChest = nil
+			end
 			Self.Status = "Auto Chest · finished chest; capped or unsellable rewards left alone"
 		end)
-		if Native.Claim and State.Id and Native.Claim:GetOpenChestId() == State.Id then
+		if (Self.Dead or not Self.Flags.Chest or State.Cancelled) and Native.Claim and State.Id and Native.Claim:GetOpenChestId() == State.Id then
 			pcall(Native.Claim.Close, Native.Claim)
 		end
 		if not Success and Self.Flags.Chest and not Self.Dead and not State.Cancelled then
-			Self.ChestFault = tostring(Failure)
-			Self.Status = "Auto Chest · " .. Self.ChestFault
+			if not State.Retry then
+				Self.ChestFault = tostring(Failure)
+			end
+			Self.Status = "Auto Chest · " .. tostring(Failure)
 		end
 		Self.ChestState = nil
 		if Session.Owner == Self then
@@ -1920,7 +2026,7 @@ function Suite.ChestStep(Self, Character, Root)
 		if not Self.Flags.Chest or Self.Dead then
 			Self:StopChest()
 		end
-		Self.NextChest = os.clock() + 0.5
+		Self.NextChest = os.clock() + (State.Retry and 2 or 0.5)
 	end)
 end
 
