@@ -66,7 +66,6 @@ local State = {
 	FireAt = 0,
 	ActiveTool = nil,
 	UiInteracting = false,
-	TouchSlider = nil,
 	TouchDrag = nil,
 	Focused = true,
 	UiUntil = 0,
@@ -650,11 +649,12 @@ local function IsOverUi(MousePosition)
 end
 
 local Success, Failure = xpcall(function()
-	local Source = Slot.WallySource
+	local Revision = "5138094a8dbad299173cb6421ed0c7dbb0f0eb7a"
+	local Source = Slot.WallyRevision == Revision and Slot.WallySource
 	if type(Source) ~= "string" then
 		local Parts = {}
 		for Index = 1, 4 do
-			Parts[Index] = game:HttpGet("https://raw.githubusercontent.com/theneutral0ne/wally-modified/305b055f1e18f140d82a8debe509c99d31423805/wally-modified-parts/part" .. Index .. ".lua")
+			Parts[Index] = game:HttpGet("https://raw.githubusercontent.com/theneutral0ne/wally-modified/" .. Revision .. "/wally-modified-parts/part" .. Index .. ".lua")
 			if not State.Running then
 				return
 			end
@@ -662,7 +662,7 @@ local Success, Failure = xpcall(function()
 		Source = table.concat(Parts, "\n")
 		local Count
 		Source, Count = Source:gsub("(\n%s*)(UserInputService%.[%w]+:Connect%b())", "%1table.insert(Library.InternalConnections, %2)")
-		assert(Count == 4, "Wally input cleanup points changed")
+		assert(Count == 2, "Wally input cleanup points changed")
 		Source, Count = Source:gsub("(Input = UserInputService.InputBegan:Connect%b())", "%1\n                table.insert(Library.InternalConnections, Input);")
 		assert(Count == 1, "Wally dropdown cleanup point changed")
 		Source, Count = Source:gsub("Library%.GlobalToggleConnection = UserInputService%.InputBegan:Connect%(function%(Key, Gpe%)", "Library.NativeToggleInput = function(Key, Gpe)", 1)
@@ -677,6 +677,7 @@ local Success, Failure = xpcall(function()
 	local Chunk, Failure = loadstring(Source, "NeutralUniversalWally")
 	assert(Chunk, Failure)
 	Slot.WallySource = Source
+	Slot.WallyRevision = Revision
 	local Library = Chunk()
 	if not State.Running then
 		Library:Destroy()
@@ -710,23 +711,8 @@ local Success, Failure = xpcall(function()
 		Controls[Entry[2]] = Aim:Toggle(Entry[1], {location = Config, flag = Entry[2], default = Config[Entry[2]]}, Changed)
 	end
 	Tuning:Section("Ranges and timing")
-	local function SlideTouch(Input)
-		local Slider = State.TouchSlider
-		local Track = Slider.Control.Root:FindFirstChild("Container", true)
-		local Inset = Track.ValueLabel.Size.X.Offset + 2
-		local Ratio = math.clamp((Input.Position.X - Track.AbsolutePosition.X - Inset) / math.max(1, Track.AbsoluteSize.X - Inset), 0, 1)
-		Slider.Control:Set(Slider.Min + (Slider.Max - Slider.Min) * Ratio)
-	end
 	for _, Entry in {{"FOV radius", "Fov", 50, 600, 1, 0}, {"Maximum range", "Distance", 50, 5000, 50, 0}, {"Camera smoothing", "Smoothing", 0.01, 1, 0.01, 2}, {"Redirect chance", "HitChance", 0, 100, 1, 0}} do
-		local Control = Tuning:Slider(Entry[1], {location = Config, flag = Entry[2], min = Entry[3], max = Entry[4], default = Config[Entry[2]], precise = true, step = Entry[5], decimals = Entry[6]}, Changed)
-		Controls[Entry[2]] = Control
-		State.Connections[#State.Connections + 1] = Control.Root.InputBegan:Connect(function(Input)
-			if Input.UserInputType == Enum.UserInputType.Touch then
-				State.TouchSlider = {Input = Input, Control = Control, Min = Entry[3], Max = Entry[4]}
-				State.UiInteracting = true
-				SlideTouch(Input)
-			end
-		end)
+		Controls[Entry[2]] = Tuning:Slider(Entry[1], {location = Config, flag = Entry[2], min = Entry[3], max = Entry[4], default = Config[Entry[2]], precise = true, step = Entry[5], decimals = Entry[6]}, Changed)
 	end
 	Controls.AutoFire = Tuning:Toggle("Auto fire", {location = Config, flag = "AutoFire", default = Config.AutoFire}, Changed)
 	Tuning:Section("Targeting")
@@ -747,7 +733,7 @@ local Success, Failure = xpcall(function()
 		Library.NativeToggleInput({KeyCode = Enum.KeyCode.RightControl}, false)
 	end)
 	State.Connections[#State.Connections + 1] = Window.object.InputBegan:Connect(function(Input)
-		if Input.UserInputType == Enum.UserInputType.Touch and not State.TouchSlider then
+		if Input.UserInputType == Enum.UserInputType.Touch then
 			State.TouchDrag = {Input = Input, Start = Input.Position, Origin = Window.object.Position}
 		end
 	end)
@@ -771,10 +757,7 @@ local Success, Failure = xpcall(function()
 			end
 			ValidateTarget(State.Mouse)
 		end
-		local Slider = State.TouchSlider
-		if Slider and Input == Slider.Input then
-			SlideTouch(Input)
-		elseif State.TouchDrag and Input == State.TouchDrag.Input then
+		if State.TouchDrag and Input == State.TouchDrag.Input then
 			local Offset = Input.Position - State.TouchDrag.Start
 			Window:SetPosition(State.TouchDrag.Origin.X.Offset + Offset.X, State.TouchDrag.Origin.Y.Offset + Offset.Y)
 		end
@@ -782,9 +765,6 @@ local Success, Failure = xpcall(function()
 	State.Connections[#State.Connections + 1] = UserInputService.InputEnded:Connect(function(Input)
 		if Input.UserInputType == Enum.UserInputType.MouseButton1 or Input.UserInputType == Enum.UserInputType.Touch then
 			State.UiInteracting = false
-		end
-		if State.TouchSlider and Input == State.TouchSlider.Input then
-			State.TouchSlider = nil
 		end
 		if State.TouchDrag and Input == State.TouchDrag.Input then
 			State.TouchDrag = nil
@@ -794,7 +774,6 @@ local Success, Failure = xpcall(function()
 		State.Focused = false
 		State.InputAllowed = false
 		State.UiInteracting = false
-		State.TouchSlider = nil
 		State.TouchDrag = nil
 		ReleaseTool()
 	end)
@@ -881,7 +860,7 @@ local Success, Failure = xpcall(function()
 		local LocalRecord = State.Records[LocalPlayer]
 		local Alive = LocalRecord and LocalRecord.Character == LocalPlayer.Character and LocalRecord.Humanoid and LocalRecord.Humanoid.Health > 0
 		local OverUi = IsOverUi(State.Mouse)
-		State.InputAllowed = Config.Enabled and Camera ~= nil and Alive == true and State.Focused and os.clock() >= State.UiUntil and not GuiService.MenuIsOpen and not UserInputService:GetFocusedTextBox() and not OverUi and not State.UiInteracting and not State.TouchSlider and not State.TouchDrag
+		State.InputAllowed = Config.Enabled and Camera ~= nil and Alive == true and State.Focused and os.clock() >= State.UiUntil and not GuiService.MenuIsOpen and not UserInputService:GetFocusedTextBox() and not OverUi and not State.UiInteracting and not State.TouchDrag
 		Circle.Visible = Config.Enabled and Config.ShowFov and Camera ~= nil
 		Circle.Position = State.Mouse
 		Circle.Radius = Config.Fov
