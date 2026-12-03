@@ -13,7 +13,7 @@ if Previous then
 	Previous:Destroy()
 end
 local Suite = {
-	Version = "2026-12-03.1",
+	Version = "2026-12-03.2",
 	Flags = {},
 	Settings = {Fov = 180, HeadChance = 40, HitChance = 100, AimRange = 1000, PlayersRange = 1500, DinosRange = 1500, ResourcesRange = 600, LootRange = 800, IgnoreTribe = true, AimPlayers = true, AimWild = true, AimTames = false, TameRange = 100, TameLevel = 1, TameSpecies = "Any knockout species", Seed = "Any compatible seed"},
 	Connections = {}, Hooks = {}, Orders = {}, Entries = {}, Creatures = {}, PendingModels = {}, Virtual = {}, Native = {}, Controls = {}, Labels = {}, Failures = {}, Cooldowns = {}, ResourceTypes = {},
@@ -955,6 +955,7 @@ Source = Source:gsub("Library%.GlobalToggleConnection = UserInputService%.InputB
 Source = Source:gsub("end%);%s*table%.insert%(Library%.InternalConnections, Library%.GlobalToggleConnection%);", "end;\nLibrary.GlobalToggleConnection = UserInputService.InputBegan:Connect(Library.NativeToggleInput);\ntable.insert(Library.InternalConnections, Library.GlobalToggleConnection);", 1)
 Source = Source:gsub("if Key.KeyCode == Enum.KeyCode.RightControl then", "if Key.KeyCode == Enum.KeyCode.RightControl or Key.KeyCode == Enum.KeyCode.RightShift then", 1)
 Source = Source:gsub("if %(not Gpe%) then", "if not Gpe and not UserInputService:GetFocusedTextBox() then", 1)
+Source = Source:gsub("math%.max%(48, math%.floor%(%(Available / TabCount%) %+ 0%.5%)%)", "math.max(1, math.floor(Available / TabCount))", 1)
 local Chunk, Failure = loadstring(Source, "PrimalWally")
 assert(Chunk, Failure)
 Suite.Library = Chunk()
@@ -974,7 +975,7 @@ for _, Row in {
 	{"Silent", "Silent aim", "Combat"}, {"MeleePlayers", "Player melee aura", "Combat"}, {"MeleeDinos", "Dinosaur melee aura", "Combat"}, {"Harvest", "Harvest aura", "Combat"},
 	{"Players", "Player ESP", "ESP"}, {"Wild", "Wild dinosaur ESP", "ESP"}, {"Tames", "Tamed dinosaur ESP", "ESP"}, {"Resources", "Resource ESP", "ESP"}, {"Loot", "Bags, corpses and containers ESP", "ESP"},
 	{"AutoTame", "Knockout taming helper", "Tames"}, {"AutoKnockout", "Automatically fire tranquilizers", "Tames"}, {"FeedTame", "Feed selected injured tame", "Tames"}, {"AutoMount", "Auto mount", "Tames"}, {"MountAttack", "Mounted attack assistance", "Tames"}, {"Reminders", "Breeding and imprint reminders", "Tames"},
-	{"Pickup", "Nearby dropped-bag pickup", "Utility"}, {"Crops", "Tend nearby owned crop plot", "Utility"}, {"Sprint", "Automatic native sprint", "Utility"}, {"Jump", "Jump over small obstacles", "Utility"}, {"NoShake", "Disable camera shake", "Utility"}, {"Equipment", "Equipment monitor", "Utility"}
+	{"Pickup", "Nearby dropped-bag pickup", "Utility"}, {"Crops", "Tend nearby owned crop plot", "Utility"}, {"Sprint", "Automatic native sprint", "Utility"}, {"Jump", "Jump over small obstacles", "Utility"}, {"NoShake", "Disable camera shake", "Utility"}
 } do
 	local Key, Label, Tab = table.unpack(Row)
 	Suite.Flags[Key] = false
@@ -1023,7 +1024,6 @@ end
 Suite.Controls.Seed = Utility:Dropdown("Crop seed", {flag = "CropSeed", list = {"Any compatible seed"}}, function(Value) Suite.Settings.Seed = Value; Suite.SaveAt = os.clock() + 0.75 end)
 Suite.Labels.Status = Combat:Label(Suite.Status, {height = 80, textSize = 11})
 Suite.Labels.Taming = Tames:Label(Suite.TameStatus, {height = 100, textSize = 11})
-Suite.Labels.Equipment = Utility:Label("Equipment monitor off", {height = 70, textSize = 11})
 Utility:Label("Settings save. Automation starts off. Gathering, taming and crop tending operate within native interaction range.", {height = 65, textSize = 11})
 Suite.Controls.Copy = Utility:Button("Copy diagnostics", function()
 	local State = Suite.Native.Ranged and Suite.Native.Ranged.state() or {}
@@ -1093,15 +1093,6 @@ function Suite.UpdateUi(Self)
 		Self.Settings.Seed = table.find(Seeds, Self.Settings.Seed) and Self.Settings.Seed or "Any compatible seed"
 		Self.Controls.Seed:Set(Self.Settings.Seed, false)
 	end
-	local Definition, Row = Self:Held()
-	if Self.Flags.Equipment and Definition and Row then
-		local Text = Definition.name .. (Row.d and string.format(" · %.0f%% condition", Row.d * 100) or "")
-		if Definition.ranged then
-			local State = Self.Native.Ranged.state()
-			Text ..= "\nAmmo " .. tostring(State.rounds or Row.m or 0) .. "/" .. tostring(Definition.ranged.mag or "draw") .. (State.reloading and " · reloading" or "")
-		elseif Definition.tool and Definition.tool.fuelItem then Text ..= "\nGasoline " .. Self:Count(Definition.tool.fuelItem) .. " · loaded cuts " .. tostring(Row.m or 0) end
-		Self.Labels.Equipment:Refresh(Text)
-	else Self.Labels.Equipment:Refresh("Equipment monitor off or empty hands") end
 	local Entry = Self.SelectedTame and Self.Creatures[Self.SelectedTame]
 	local Species = Entry and Entry.Model:GetAttribute("Species")
 	local Supported = Species and Self.Native.Filter.row(Species) ~= nil or false
