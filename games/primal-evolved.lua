@@ -13,10 +13,10 @@ if Previous then
 	Previous:Destroy()
 end
 local Suite = {
-	Version = "2026-12-03.4",
+	Version = "2026-12-03.5",
 	Flags = {},
-	Settings = {Fov = 180, HeadChance = 40, HitChance = 100, AimRange = 1000, PlayersRange = 1500, DinosRange = 1500, ResourcesRange = 600, LootRange = 800, IgnoreTribe = true, AimPlayers = true, AimWild = true, AimTames = false, TameRange = 100, Seed = "Any compatible seed"},
-	Connections = {}, Hooks = {}, Orders = {}, Entries = {}, Creatures = {}, PendingModels = {}, Virtual = {}, Native = {}, Controls = {}, Labels = {}, Failures = {}, Cooldowns = {}, ResourceTypes = {},
+	Settings = {Fov = 180, HeadChance = 40, HitChance = 100, HipAccuracy = true, AimRange = 1000, PlayersRange = 1500, DinosRange = 1500, ResourcesRange = 600, LootRange = 800, IgnoreTribe = true, AimPlayers = true, AimWild = true, AimTames = false, TameRange = 100, Seed = "Any compatible seed"},
+	Connections = {}, Hooks = {}, Orders = {}, Predictions = {}, ShotCounts = {HipSent = 0, AdsSent = 0, HipRedirected = 0, AdsRedirected = 0, AimedHip = 0, BolaSent = 0, BolaRedirected = 0}, Entries = {}, Creatures = {}, PendingModels = {}, Virtual = {}, Native = {}, Controls = {}, Labels = {}, Failures = {}, Cooldowns = {}, ResourceTypes = {},
 	Status = "Loading native systems", CombatStatus = "Combat off", TameStatus = "Native tame orders idle", InventoryStatus = "Inventory idle", Alert = "", Dead = false,
 	SettingsFile = "primal-evolved-settings-" .. game.PlaceId .. "-" .. Player.UserId .. ".json"
 }
@@ -475,20 +475,34 @@ function Suite.AimCandidates(Self, Origin)
 	return Result
 end
 
-function Suite.ShotSolution(Self, Origin, Definition, Charge, Shot)
+function Suite.BolaTarget(Self, Entry)
+	local Config = Self.Native.Balance.Combat.Ranged.Bola
+	local Subject = Entry.Kind == "Players" and Players:GetPlayerByUserId(Entry.Id) or Entry.Model
+	local Until = Subject and Subject:GetAttribute("BolaUntil")
+	if not Config.RebindWhileHeld and Subject and (Subject:GetAttribute("BolaHeld") == true or Subject:GetAttribute("Bola") == true or type(Until) == "number" and Until > workspace:GetServerTimeNow()) then return false end
+	if Entry.Kind == "Players" then return true end
+	local Definition = Self.Native.Creatures.get(Entry.Model:GetAttribute("Species"))
+	if not Definition then return false end
+	if Entry.Model:GetAttribute("Alpha") == true then Definition = table.clone(Definition); Definition.alpha = true end
+	return Self.Native.Bola.canHoldCreature(Definition, Config.MaxTargetHeight)
+end
+
+function Suite.ShotSolution(Self, Origin, Definition, Charge, Shot, Delay)
 	if not Self:CanAct() or not Self.Flags.Silent then return end
 	if Shot and math.random(1, 100) > Self.Settings.HitChance then return end
-	local HeadFirst = not Shot or math.random(1, 100) <= Self.Settings.HeadChance
-	local Speed = Self.Native.Projectile.launchSpeed(Charge or 1, Definition.speedMin or 0, Definition.speedMax or 0)
+	local IsBola = Definition.kind == "throw" and Definition.item == "item.bola"
+	local HeadFirst = not IsBola and (not Shot or math.random(1, 100) <= Self.Settings.HeadChance)
+	local Speed = IsBola and Self.Native.Bola.windSpeed(Charge or 1, Definition.speedMin, Definition.speedMax) or Self.Native.Projectile.launchSpeed(Charge or 1, Definition.speedMin or 0, Definition.speedMax or 0)
 	local Gravity = Self.Native.RangedDefs.gravityFor(Definition)
 	local Drag = Self.Native.RangedDefs.drag()
 	for _, Entry in Self:AimCandidates(Origin) do
+		if IsBola and not Self:BolaTarget(Entry) then continue end
 		local Heads, Bodies = Self:TargetPoints(Entry)
 		local Points = {}
 		if HeadFirst then for _, Point in Heads do table.insert(Points, Point) end end
-		local Offset = #Bodies > 0 and math.random(1, #Bodies) or 1
+		local Offset = not IsBola and #Bodies > 0 and math.random(1, #Bodies) or 1
 		for Index = 1, #Bodies do table.insert(Points, Bodies[(Index + Offset - 2) % #Bodies + 1]) end
-		if not HeadFirst then for _, Point in Heads do table.insert(Points, Point) end end
+		if not HeadFirst and not IsBola then for _, Point in Heads do table.insert(Points, Point) end end
 		for _, Point in Points do
 			if (Point - Origin).Magnitude > (Definition.maxRange or 1000) then continue end
 			if not Self:Visible(Entry, Origin, Point) then continue end
@@ -496,7 +510,7 @@ function Suite.ShotSolution(Self, Origin, Definition, Charge, Shot)
 			if Definition.hitscan then
 				Direction, Flight = (Point - Origin).Unit, 0
 			else
-				Direction, Flight = Self:Intercept(Origin, Point, Entry.Velocity or Vector3.zero, Speed, Gravity, Drag, Definition.lifetime)
+				Direction, Flight = Self:Intercept(Origin, Point + (Entry.Velocity or Vector3.zero) * (Delay or 0), Entry.Velocity or Vector3.zero, Speed, Gravity, Drag, Definition.lifetime)
 			end
 			if not Direction or Flight * Speed > (Definition.maxRange or 2000) * 2 then continue end
 			local Clear = true
@@ -508,39 +522,64 @@ function Suite.ShotSolution(Self, Origin, Definition, Charge, Shot)
 					Previous = Position
 				end
 			end
-			if Clear then return {Entry = Entry, Origin = Origin, Direction = Direction, Point = Point + (Entry.Velocity or Vector3.zero) * Flight, Speed = Speed, Flight = Flight, Until = os.clock() + 0.15} end
+			if Clear then return {Entry = Entry, Origin = Origin, Direction = Direction, Point = Point + (Entry.Velocity or Vector3.zero) * (Flight + (Delay or 0)), Speed = Speed, Flight = Flight, Bola = IsBola, Until = os.clock() + (IsBola and (Delay or 0) + 0.35 or 0.15)} end
 		end
 	end
 end
 
 function Suite.Redirect(Self, Name, Args)
-	if Name ~= "FireGun" and Name ~= "Fire" then return end
+	if Name ~= "FireGun" and Name ~= "Fire" and Name ~= "Throw" then return end
 	Self.Shot = nil
 	local Definition, Row, Snapshot = Self:Held()
 	local Profile = Definition and Definition.ranged
-	if not Profile or not Row or Snapshot.active ~= Args[1] or Name == "FireGun" and Profile.kind ~= "gun" or Name == "Fire" and Profile.kind ~= "fire" then return end
-	local Start = Name == "FireGun" and 2 or 3
-	local Sequence = Name == "FireGun" and 9 or 10
-	local CameraIndex = Name == "FireGun" and 11 or 12
-	if Args.n < CameraIndex + 6 then return end
+	if not Profile or not Row or Snapshot.active ~= Args[1] or Name == "FireGun" and Profile.kind ~= "gun" or Name == "Fire" and Profile.kind ~= "fire" or Name == "Throw" and (Profile.kind ~= "throw" or Profile.item ~= "item.bola") then return end
+	local Start = Name == "Fire" and 3 or 2
+	local Sequence = Name == "Fire" and 10 or Name == "Throw" and 8 or 9
+	local CameraIndex = Name == "Fire" and 12 or Name == "Throw" and 10 or 11
+	if Args.n < Sequence then return end
 	for Index = Start, Start + 5 do if type(Args[Index]) ~= "number" then return end end
 	local Origin = Vector3.new(Args[Start], Args[Start + 1], Args[Start + 2])
 	local OriginalDirection = Vector3.new(Args[Start + 3], Args[Start + 4], Args[Start + 5])
 	local Charge = Name == "Fire" and Args[9] or 1
-	local Solution = Self:ShotSolution(Origin, Profile, Charge, true)
-	if not Solution then return end
-	local Camera = workspace.CurrentCamera
-	local CameraDirection = (Solution.Point - Camera.CFrame.Position).Unit
+	local Delay = 0
+	if Name == "Throw" then
+		if (Profile.minWind or 0) > 0 then
+			if type(Args[17]) ~= "number" then Self.CombatStatus = "Native bola retained: wind duration unavailable"; return end
+			Charge = Self.Native.Bola.windCharge(Args[17], Profile.minWind, Profile.fullWind)
+		end
+		Delay = Self.Native.Timing.releaseDelay(Profile.item)
+	end
+	local Hip = Name == "FireGun" and Args[8] == false
+	local Solution = Self:ShotSolution(Origin, Profile, Charge, true, Delay)
+	Self.LastShot = {Mode = Name == "Throw" and "Bola" or Name == "FireGun" and (Hip and "Hip-fire" or "ADS") or "Bow", Redirected = Solution ~= nil, Charge = Charge}
+	if not Solution then Self.CombatStatus = "Native shot retained: no eligible trajectory or hit-chance miss"; return end
 	Args[Start + 3], Args[Start + 4], Args[Start + 5] = Solution.Direction.X, Solution.Direction.Y, Solution.Direction.Z
-	Args[CameraIndex], Args[CameraIndex + 1], Args[CameraIndex + 2] = Camera.CFrame.Position.X, Camera.CFrame.Position.Y, Camera.CFrame.Position.Z
-	Args[CameraIndex + 3], Args[CameraIndex + 4], Args[CameraIndex + 5] = CameraDirection.X, CameraDirection.Y, CameraDirection.Z
-	Args[CameraIndex + 6] = math.clamp((Solution.Point - Camera.CFrame.Position).Magnitude, 0, 10000)
+	if Args.n >= CameraIndex + 5 and type(Args[CameraIndex]) == "number" and type(Args[CameraIndex + 1]) == "number" and type(Args[CameraIndex + 2]) == "number" then
+		local CameraPosition = Vector3.new(Args[CameraIndex], Args[CameraIndex + 1], Args[CameraIndex + 2])
+		local AimPoint = Solution.Point
+		if Solution.Bola and Self.Native.Balance.Combat.Ranged.Bola.CrosshairLine == true then AimPoint = Origin + Solution.Direction * (Solution.Point - Origin).Magnitude end
+		local Delta = AimPoint - CameraPosition
+		if Delta.Magnitude > 0.001 then
+			local CameraDirection = Delta.Unit
+			Args[CameraIndex + 3], Args[CameraIndex + 4], Args[CameraIndex + 5] = CameraDirection.X, CameraDirection.Y, CameraDirection.Z
+			if Args.n >= CameraIndex + 6 then Args[CameraIndex + 6] = math.clamp(Delta.Magnitude, 0, 10000) end
+		end
+	end
+	if Hip and Self.Settings.HipAccuracy and (Self.Native.Balance.Weapons or {}).AdsTolerance == true and type(Profile.adsSpread) == "number" then Args[8] = true; Self.ShotCounts.AimedHip += 1 end
 	Solution.Id = Args[Sequence]
 	Solution.Hitscan = Profile.hitscan
 	Solution.OriginalDirection = OriginalDirection
+	local AmmoIndex = Name == "Fire" and Args[2] or Name == "Throw" and 1 or Row.ma and Self.Native.RangedDefs.ammoIndex(Profile, Row.ma) or 1
+	Solution.Visual = Profile.ammo[AmmoIndex] and Profile.ammo[AmmoIndex].visual
+	if Name == "FireGun" then Solution.Spread = Self.Native.WeaponMath.spreadFor(Profile, Args[8]) end
+	if not Solution.Hitscan then Self.Predictions[Solution.Id] = Solution end
 	Self.Shot = Solution
 	Self.AimEntry = Solution.Entry
 	Self.Redirected = (Self.Redirected or 0) + 1
+	if Name == "FireGun" then Self.ShotCounts[Hip and "HipRedirected" or "AdsRedirected"] += 1 elseif Name == "Throw" then Self.ShotCounts.BolaRedirected += 1 end
+	Self.LastShot.Spread = Solution.Spread
+	Self.LastShot.Flight = Solution.Flight
+	Self.CombatStatus = "Silent " .. Self.LastShot.Mode .. " → " .. Solution.Entry.Model.Name
 end
 
 function Suite.Install(Self, Table, Key, Build)
@@ -554,14 +593,15 @@ end
 function Suite.InstallCombat(Self)
 	Self:Install(Self.Native.Net, "fire", function(Original)
 		return function(Name, ...)
-			if Self.Dead or Name ~= "Fire" and Name ~= "FireGun" or not Self.Flags.Silent and not Self.Flags.TamingInfo then return Original(Name, ...) end
+			if Self.Dead or Name ~= "Fire" and Name ~= "FireGun" and Name ~= "Throw" or not Self.Flags.Silent and not Self.Flags.TamingInfo then return Original(Name, ...) end
 			local Args = table.pack(...)
+			if Name == "FireGun" then Self.ShotCounts[Args[8] == false and "HipSent" or "AdsSent"] += 1 elseif Name == "Throw" then local Definition = Self:Held(); if Definition and Definition.ranged and Definition.ranged.item == "item.bola" then Self.ShotCounts.BolaSent += 1 end end
 			if Self.Flags.Silent then
 				local Success, Failure = pcall(Self.Redirect, Self, Name, Args)
 				if not Success then Self.CombatStatus = "Aim integration: " .. tostring(Failure); Args = table.pack(...) end
 			end
 			local Results = table.pack(Original(Name, table.unpack(Args, 1, Args.n)))
-			if Self.Flags.TamingInfo then
+			if Self.Flags.TamingInfo and Name ~= "Throw" then
 				local Success, Failure = pcall(Self.RecordTranq, Self, Name, Args)
 				if not Success then Self.Failures.TamingActivity = tostring(Failure) end
 			end
@@ -570,8 +610,12 @@ function Suite.InstallCombat(Self)
 	end)
 	Self:Install(Self.Native.ProjectileView, "predict", function(Original)
 		return function(Id, Visual, Origin, Velocity, ...)
-			local Shot = Self.Shot
-			if not Self.Dead and Shot and Shot.Id == Id and os.clock() <= Shot.Until then Origin, Velocity = Shot.Origin, Shot.Direction * Shot.Speed end
+			local Shot = Self.Predictions[Id]
+			if not Self.Dead and Self.Flags.Silent and Shot and Shot.Visual == Visual and os.clock() <= Shot.Until then
+				if not Shot.Bola then Origin = Shot.Origin end
+				Velocity = Shot.Direction * Shot.Speed
+				Self.Predictions[Id] = nil
+			end
 			return Original(Id, Visual, Origin, Velocity, ...)
 		end
 	end)
@@ -582,10 +626,10 @@ function Suite.InstallCombat(Self)
 		end
 	end)
 	Self:Install(Self.Native.WeaponMath, "spreadDirs", function(Original)
-		return function(Direction, ...)
+		return function(Direction, Pellets, Spread, Seed, ...)
 			local Shot = Self.Shot
-			if not Self.Dead and Shot and Shot.Hitscan and not Shot.TraceUsed and os.clock() <= Shot.Until and (Direction - Shot.OriginalDirection).Magnitude < 0.0001 then Direction = Shot.Direction; Shot.TraceUsed = true end
-			return Original(Direction, ...)
+			if not Self.Dead and Self.Flags.Silent and Shot and Shot.Hitscan and not Shot.TraceUsed and os.clock() <= Shot.Until and (Direction - Shot.OriginalDirection).Magnitude < 0.0001 then Direction = Shot.Direction; Spread = Shot.Spread or Spread; Shot.TraceUsed = true end
+			return Original(Direction, Pellets, Spread, Seed, ...)
 		end
 	end)
 end
@@ -819,9 +863,10 @@ end
 
 function Suite.Step(Self)
 	if not Self.Ready or Self.Dead then return end
+	local Now = os.clock()
+	for Id, Shot in Self.Predictions do if Now > Shot.Until then Self.Predictions[Id] = nil end end
 	local _, Root = Self:Character()
 	if not Root then Self:RestoreInventory(); return end
-	local Now = os.clock()
 	for Model, AddedAt in Self.PendingModels do
 		Self:Track(Model)
 		if Self.Entries[Model] or not Model.Parent or Now - AddedAt > 5 then Self.PendingModels[Model] = nil end
@@ -850,8 +895,16 @@ function Suite.Step(Self)
 		Self.AimEntry = nil
 		local Definition = Self:Held()
 		if Self.Flags.Silent and Definition and Definition.ranged then
-			local Candidates = Self:AimCandidates(Root.Position)
-			Self.AimEntry = Candidates[1]
+			if Definition.ranged.item == "item.bola" then
+				local State = Self.Native.Ranged.state()
+				local Profile = Definition.ranged
+				local Charge = Self.Native.Bola.windCharge(State.windHeld or 0, Profile.minWind or 0, Profile.fullWind or 0)
+				local Solution = Self:ShotSolution((Player.Character:FindFirstChild("Head") or Root).Position, Profile, Charge, false, Self.Native.Timing.releaseDelay(Profile.item))
+				Self.AimEntry = Solution and Solution.Entry
+			else
+				local Candidates = Self:AimCandidates(Root.Position)
+				Self.AimEntry = Candidates[1]
+			end
 		end
 	end
 end
@@ -1161,7 +1214,7 @@ for _, Row in {
 		if not Value and Key == "Crops" then Suite:RestoreInventory() end
 		if not Value and Key == "TamingInfo" then for _, Entry in Suite.Creatures do Suite:RemoveTamingVisual(Entry) end end
 		if not Value and Key == "Sprint" then Suite:Input("Sprint", false) end
-		if not Value and Key == "Silent" then Suite.Shot = nil; Suite.AimEntry = nil end
+		if not Value and Key == "Silent" then Suite.Shot = nil; Suite.AimEntry = nil; table.clear(Suite.Predictions) end
 	end)
 end
 for _, Row in {
@@ -1174,7 +1227,7 @@ for _, Row in {
 	Suite.Controls[Key] = Control
 	table.insert(Sliders, {Control = Control, Minimum = Minimum, Maximum = Maximum})
 end
-for _, Row in {{"IgnoreTribe", "Ignore tribe and allies"}, {"AimPlayers", "Aim at players"}, {"AimWild", "Aim at wild dinosaurs"}, {"AimTames", "Aim at enemy tames"}} do
+for _, Row in {{"HipAccuracy", "Hip-fire aimed accuracy"}, {"IgnoreTribe", "Ignore tribe and allies"}, {"AimPlayers", "Aim at players"}, {"AimWild", "Aim at wild dinosaurs"}, {"AimTames", "Aim at enemy tames"}} do
 	local Key, Label = table.unpack(Row)
 	Suite.Controls[Key] = Combat:Toggle(Label, {location = Suite.Settings, flag = Key, default = Suite.Settings[Key]}, function() Suite.SaveAt = os.clock() + 0.75 end)
 end
@@ -1207,7 +1260,7 @@ Utility:Label("Settings save. Automation starts off. Gathering and crop tending 
 Suite.Controls.Copy = Utility:Button("Copy diagnostics", function()
 	local State = Suite.Native.Ranged and Suite.Native.Ranged.state() or {}
 	local Details = {Held = State.held, AmmoKind = State.ammo, Rounds = State.rounds, Reloading = State.reloading, ReadyIn = State.readyIn, Busy = State.busy, Error = State.lastError, Stats = State.stats}
-	local Message = "Primal Evolved " .. Suite.Version .. "\n" .. Suite.Status .. "\n" .. Suite.CombatStatus .. "\n" .. Suite.TameStatus .. "\nRedirected shots: " .. tostring(Suite.Redirected or 0) .. "\nNative ranged: " .. HttpService:JSONEncode(Details) .. "\nFailures: " .. HttpService:JSONEncode(Suite.Failures)
+	local Message = "Primal Evolved " .. Suite.Version .. "\n" .. Suite.Status .. "\n" .. Suite.CombatStatus .. "\n" .. Suite.TameStatus .. "\nRedirected shots: " .. tostring(Suite.Redirected or 0) .. "\nShot modes: " .. HttpService:JSONEncode(Suite.ShotCounts) .. "\nLast shot: " .. HttpService:JSONEncode(Suite.LastShot or {}) .. "\nNative ranged: " .. HttpService:JSONEncode(Details) .. "\nFailures: " .. HttpService:JSONEncode(Suite.Failures)
 	if setclipboard then setclipboard(Message) else print(Message) end
 end)
 Suite.Controls.Unload = Utility:Button("Unload", function() Suite:Destroy() end)
@@ -1326,7 +1379,7 @@ function Suite.UpdateUi(Self)
 	end
 end
 
-table.insert(Suite.Connections, Player.CharacterRemoving:Connect(function() Suite:RestoreInventory(); for _, Entry in Suite.Creatures do Suite:RemoveTamingVisual(Entry) end; Suite.Shot = nil end))
+table.insert(Suite.Connections, Player.CharacterRemoving:Connect(function() Suite:RestoreInventory(); for _, Entry in Suite.Creatures do Suite:RemoveTamingVisual(Entry) end; Suite.Shot = nil; table.clear(Suite.Predictions) end))
 table.insert(Suite.Connections, Player.OnTeleport:Connect(function(State) if State == Enum.TeleportState.Started then Suite:Save(); Suite:RestoreInventory() end end))
 local NextRender, NextUi = 0, 0
 table.insert(Suite.Connections, RunService.RenderStepped:Connect(function()
@@ -1349,7 +1402,7 @@ task.spawn(function()
 		local Shared = BadWave:WaitForChild("Shared", 30)
 		local Client = BadWave:WaitForChild("Client", 30)
 		assert(Shared and Client, "Shared/client modules have not loaded")
-		for Key, Name in {Net = "Net", Balance = "Config/Balance", Items = "ItemDefs", Harvest = "HarvestMath", Projectile = "ProjectileMath", RangedDefs = "RangedDefs", WeaponMath = "WeaponMath", RegionRock = "RegionRock", Relations = "EnemyTameRules", TameMath = "TameMath", CreatureMath = "CreatureMath", RideDefs = "RideDefs", Filter = "HarvestFilter", Farm = "FarmMath", Creatures = "CreatureDefs", Headshots = "HeadshotRules", Chainsaw = "ChainsawMath", ArrowStick = "ArrowStick", Feed = "TameFeedRules", PickRules = "PickRules"} do
+		for Key, Name in {Net = "Net", Balance = "Config/Balance", Items = "ItemDefs", Harvest = "HarvestMath", Projectile = "ProjectileMath", RangedDefs = "RangedDefs", WeaponMath = "WeaponMath", RegionRock = "RegionRock", Relations = "EnemyTameRules", Bola = "BolaRules", Timing = "SurvivorActTiming", TameMath = "TameMath", CreatureMath = "CreatureMath", RideDefs = "RideDefs", Filter = "HarvestFilter", Farm = "FarmMath", Creatures = "CreatureDefs", Headshots = "HeadshotRules", Chainsaw = "ChainsawMath", ArrowStick = "ArrowStick", Feed = "TameFeedRules", PickRules = "PickRules"} do
 			if Suite.Dead then return end
 			local Module = Shared
 			for Segment in Name:gmatch("[^/]+") do Module = Module:WaitForChild(Segment, 30); assert(Module, "Missing native module " .. Name) end
