@@ -1,0 +1,1227 @@
+local Environment = getgenv and getgenv() or _G
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local GuiService = game:GetService("GuiService")
+local HttpService = game:GetService("HttpService")
+local TextService = game:GetService("TextService")
+while not game:IsLoaded() or not Players.LocalPlayer or not Players.LocalPlayer:FindFirstChild("PlayerGui") do task.wait() end
+local Player = Players.LocalPlayer
+local Previous = Environment.PrimalEvolvedSuite
+if Previous then
+	Previous:Destroy()
+end
+local Suite = {
+	Version = "2026-12-03.1",
+	Flags = {},
+	Settings = {Fov = 180, HeadChance = 40, HitChance = 100, AimRange = 1000, PlayersRange = 1500, DinosRange = 1500, ResourcesRange = 600, LootRange = 800, IgnoreTribe = true, AimPlayers = true, AimWild = true, AimTames = false, TameRange = 100, TameLevel = 1, TameSpecies = "Any knockout species", Seed = "Any compatible seed"},
+	Connections = {}, Hooks = {}, Orders = {}, Entries = {}, Creatures = {}, PendingModels = {}, Virtual = {}, Native = {}, Controls = {}, Labels = {}, Failures = {}, Cooldowns = {}, ResourceTypes = {},
+	Status = "Loading native systems", CombatStatus = "Combat off", TameStatus = "Taming off", InventoryStatus = "Inventory idle", Alert = "", Dead = false,
+	SettingsFile = "primal-evolved-settings-" .. game.PlaceId .. "-" .. Player.UserId .. ".json"
+}
+Environment.PrimalEvolvedSuite = Suite
+if type(readfile) == "function" then
+	local Read, Source = pcall(readfile, Suite.SettingsFile)
+	if Read then
+		local Decoded, Saved = pcall(HttpService.JSONDecode, HttpService, Source)
+		if Decoded and type(Saved) == "table" then
+			for Key, Default in Suite.Settings do
+				local Value = Saved[Key]
+				if type(Value) == type(Default) and (type(Value) ~= "number" or Value == Value and math.abs(Value) < math.huge) then
+					Suite.Settings[Key] = Value
+				end
+			end
+			if type(Saved.ResourceTypes) == "table" then
+				Suite.ResourceTypes = Saved.ResourceTypes
+			end
+		end
+	end
+end
+for Key, Bounds in {Fov = {30, 600}, HeadChance = {0, 100}, HitChance = {0, 100}, AimRange = {25, 2000}, PlayersRange = {50, 5000}, DinosRange = {50, 5000}, ResourcesRange = {25, 2000}, LootRange = {25, 3000}, TameRange = {10, 500}, TameLevel = {1, 500}} do
+	Suite.Settings[Key] = math.clamp(Suite.Settings[Key], Bounds[1], Bounds[2])
+end
+
+function Suite.Save(Self)
+	Self.SaveAt = nil
+	if type(writefile) == "function" then
+		local Saved = table.clone(Self.Settings)
+		Saved.ResourceTypes = Self.ResourceTypes
+		local Success, Failure = pcall(function() writefile(Self.SettingsFile, HttpService:JSONEncode(Saved)) end)
+		Self.SettingsStatus = Success and "Settings saved; automation starts off" or "Settings save failed: " .. tostring(Failure)
+	end
+end
+
+function Suite.Input(Self, Action, Down)
+	if Self.Virtual[Action] == Down or not Self.Native.Input then
+		return
+	end
+	if Self.Native.Input.virtualAction(Action, Down) then
+		Self.Virtual[Action] = Down
+	end
+end
+
+function Suite.Release(Self)
+	for Action, Down in Self.Virtual do
+		if Down then
+			Self:Input(Action, false)
+		end
+	end
+	Self.DrawUntil = nil
+end
+
+function Suite.RestoreInventory(Self)
+	Self:Release()
+	local Snapshot = Self.Native.Inventory and Self.Native.Inventory.snapshot()
+	if Self.OpenedFor and Snapshot and Snapshot.ext and Snapshot.ext.id == Self.OpenedFor then
+		pcall(Self.Native.Net.fire, "CloseContainer")
+	end
+	Self.OpenedFor = nil
+	Self.InventoryRequest = nil
+end
+
+function Suite.Destroy(Self)
+	if Self.Dead then return end
+	Self.Dead = true
+	Self:Save()
+	Self:RestoreInventory()
+	for _, Connection in Self.Connections do Connection:Disconnect() end
+	for _, Hook in Self.Hooks do
+		if Hook.Table[Hook.Key] == Hook.Wrapper then Hook.Table[Hook.Key] = Hook.Original end
+	end
+	for _, Entry in Self.Entries do
+		if Entry.Highlight then Entry.Highlight:Destroy() end
+		if Entry.Label then Entry.Label:Destroy() end
+		if Entry.Bar then Entry.Bar:Destroy() end
+	end
+	if Self.Library then Self.Library:Destroy() end
+	if Self.Overlay then Self.Overlay:Destroy() end
+	if Environment.PrimalEvolvedSuite == Self then Environment.PrimalEvolvedSuite = nil end
+end
+
+function Suite.Character(Self)
+	local Character = Player.Character
+	local Root = Character and Character:FindFirstChild("HumanoidRootPart")
+	local Humanoid = Character and Character:FindFirstChildOfClass("Humanoid")
+	if Root and Humanoid and Humanoid.Health > 0 and Player:GetAttribute("Dead") ~= true then return Character, Root, Humanoid end
+end
+
+function Suite.CanAct(Self, InventoryAllowed)
+	local Character = Self:Character()
+	local Status = Player:GetAttribute("Status")
+	return not Self.Dead and Self.Ready and Character ~= nil and not GuiService.MenuIsOpen and not UserInputService:GetFocusedTextBox() and not (type(Status) == "string" and Status:find("Unconscious", 1, true)) and (InventoryAllowed or not Self.Native.Inventory.isOpen())
+end
+
+function Suite.Held(Self)
+	local Snapshot = Self.Native.Inventory.snapshot()
+	if Snapshot and Snapshot.c and Snapshot.active and Snapshot.active > 0 then
+		for _, Row in Snapshot.c.hotbar or {} do
+			if Row.s == Snapshot.active then return Self.Native.Items.get(Row.i), Row, Snapshot end
+		end
+	end
+	return nil, nil, Snapshot
+end
+
+function Suite.Count(Self, Item, Container)
+	local Snapshot = Self.Native.Inventory.snapshot()
+	local Count = 0
+	for _, Row in Snapshot and Snapshot.c and Snapshot.c[Container or "inv"] or {} do
+		if Row.i == Item then Count += math.max(0, tonumber(Row.q) or 0) end
+	end
+	return Count
+end
+
+function Suite.Send(Self, Key, Delay, Name, ...)
+	if Self.Dead or os.clock() < (Self.Cooldowns[Key] or 0) then return false end
+	Self.Cooldowns[Key] = os.clock() + Delay
+	Self.Native.Net.fire(Name, ...)
+	return true
+end
+
+function Suite.Friendly(Self, Owner)
+	local State = Self.Native.Tribes.state()
+	local Viewer = Self.Native.Relations.viewerFrom(Player.UserId, Player:GetAttribute("BW_TribeId"), State)
+	return Self.Native.Relations.isFriendly(Self.Native.Relations.relation(Viewer, Owner))
+end
+
+function Suite.Nearest(Self, Kind, Limit, Predicate)
+	local _, Root = Self:Character()
+	if not Root then return end
+	local Best, BestPoint, Distance
+	for _, Entry in Self.Entries do
+		if Entry.Kind == Kind and Entry.Model.Parent and (not Predicate or Predicate(Entry)) then
+			local Point = Self:Point(Entry, Root.Position)
+			local Current = Point and (Point - Root.Position).Magnitude
+			if Current and Current <= Limit and (not Distance or Current < Distance) then Best, BestPoint, Distance = Entry, Point, Current end
+		end
+	end
+	return Best, BestPoint, Distance
+end
+
+function Suite.Transfer(Self, Container, Row, Destination, Quantity)
+	local Snapshot = Self.Native.Inventory.snapshot()
+	if Self.InventoryRequest or not Snapshot or not Snapshot.ext or Snapshot.ext.id ~= Self.OpenedFor then return false end
+	Quantity = math.min(math.max(1, math.floor(Quantity)), Row.q)
+	Self.InventoryRequest = {Container = Container, Destination = Destination, BeforeDestination = Self:Count(Row.i, Destination), Slot = Row.s, Item = Row.i, Quantity = Row.q, Revision = Snapshot.rev, Until = os.clock() + 5, External = Self.OpenedFor}
+	Self.Native.Inventory.move(Container, Row.s, Destination, 0, Quantity)
+	return true
+end
+
+function Suite.InventoryReady(Self)
+	local Request = Self.InventoryRequest
+	if not Request then return os.clock() >= (Self.InventoryBackoff or 0) end
+	local Snapshot = Self.Native.Inventory.snapshot()
+	local Remaining = 0
+	for _, Row in Snapshot and Snapshot.c and Snapshot.c[Request.Container] or {} do
+		if Row.s == Request.Slot and Row.i == Request.Item then Remaining = Row.q end
+	end
+	if Snapshot and Snapshot.ext and Snapshot.ext.id == Request.External and Snapshot.rev ~= Request.Revision and Remaining < Request.Quantity and Self:Count(Request.Item, Request.Destination) - Request.BeforeDestination == Request.Quantity - Remaining then
+		Self.InventoryRequest = nil
+		Self.InventoryStatus = "Inventory transfer confirmed"
+		return true
+	end
+	if os.clock() > Request.Until then
+		Self.InventoryRequest = nil
+		Self.InventoryBackoff = os.clock() + 5
+		Self.InventoryStatus = "Transfer not confirmed; backing off"
+	end
+	return false
+end
+
+function Suite.Track(Self, Object)
+	if Self.Dead or Self.Entries[Object] or not Object.Parent then return end
+	local Kind
+	if Object:IsA("Model") and type(Object:GetAttribute("SurvivorUserId")) == "number" then
+		Kind = "Players"
+	elseif Object:IsA("Model") and type(Object:GetAttribute("CreatureId")) == "number" then
+		Kind = "Dinos"
+	elseif (Object:IsA("Model") or Object:IsA("BasePart")) and (type(Object:GetAttribute("NodeId")) == "number" or type(Object:GetAttribute("DecorRock")) == "string" or type(Object:GetAttribute("DecorTree")) == "string") then
+		Kind = "Resources"
+	elseif (Object:IsA("Model") or Object:IsA("BasePart")) and type(Object:GetAttribute("ContainerId")) == "number" then
+		Kind = "Loot"
+	end
+	if Kind then
+		local Entry = {Model = Object, Kind = Kind, Id = Object:GetAttribute("CreatureId") or Object:GetAttribute("SurvivorUserId") or Object:GetAttribute("NodeId") or Object:GetAttribute("ContainerId"), DecorKey = Object:GetAttribute("DecorTree") or Object:GetAttribute("DecorRock")}
+		Self.Entries[Object] = Entry
+		if Kind == "Dinos" then Self.Creatures[Entry.Id] = Entry end
+	end
+end
+
+function Suite.Main(Self, Entry)
+	local Model = Entry.Model
+	if Model:IsA("BasePart") then return Model end
+	return Model:FindFirstChild("Hitbox") or Model:FindFirstChild("HumanoidRootPart") or Model.PrimaryPart or Model:FindFirstChildWhichIsA("BasePart", true)
+end
+
+function Suite.Point(Self, Entry, From)
+	local Part = Self:Main(Entry)
+	if not Part then return end
+	local Position = Part.CFrame:PointToObjectSpace(From)
+	local Half = Part.Size / 2
+	return Part.CFrame:PointToWorldSpace(Vector3.new(math.clamp(Position.X, -Half.X, Half.X), math.clamp(Position.Y, -Half.Y, Half.Y), math.clamp(Position.Z, -Half.Z, Half.Z)))
+end
+
+function Suite.Health(Self, Entry)
+	if Entry.Kind == "Dinos" then
+		local Health, Maximum = Self.Native.Health.byId(Entry.Id)
+		if type(Health) == "number" and type(Maximum) == "number" then return Health, Maximum end
+		local Tame = Self.Native.Tames.forCreature(Entry.Id)
+		if Tame and type(Tame.hp) == "number" and type(Tame.mhp) == "number" then return Tame.hp, Tame.mhp end
+	elseif Entry.Kind == "Players" then
+		local Humanoid = Entry.Model:FindFirstChildOfClass("Humanoid")
+		if Humanoid then return Humanoid.Health, Humanoid.MaxHealth end
+	else
+		local Health, Maximum = Entry.Model:GetAttribute("Health"), Entry.Model:GetAttribute("MaxHealth")
+		if type(Health) == "number" and type(Maximum) == "number" then return Health, Maximum end
+	end
+end
+
+function Suite.Hostile(Self, Entry, IncludeWild)
+	local Model = Entry.Model
+	if not Model.Parent or Model == Player.Character then return false end
+	local State = Model:GetAttribute("State")
+	if State == "Dead" or State == "Unconscious" then return false end
+	local Health = Self:Health(Entry)
+	if Health and Health <= 0 then return false end
+	if Entry.Kind == "Players" then
+		if Entry.Id == Player.UserId then return false end
+		return not Self.Settings.IgnoreTribe or not Self:Friendly("p:" .. tostring(Entry.Id))
+	end
+	if Entry.Kind ~= "Dinos" then return false end
+	local Owner = Model:GetAttribute("Owner")
+	if Self:Friendly(Owner) then return false end
+	if Owner == "w" or Owner == nil or Owner == "" then return IncludeWild end
+	return true
+end
+
+function Suite.Visible(Self, Entry, Origin, Point)
+	local Character = Player.Character
+	local Ignore = {Character}
+	for _, Name in {"BW_Projectiles", "BadWaveProjectiles"} do
+		local Folder = workspace:FindFirstChild(Name)
+		if Folder then table.insert(Ignore, Folder) end
+	end
+	local Ridden = Self.Creatures[Player:GetAttribute("RidingId")]
+	if Ridden then table.insert(Ignore, Ridden.Model) end
+	local Params = RaycastParams.new()
+	Params.FilterType = Enum.RaycastFilterType.Exclude
+	Params.FilterDescendantsInstances = Ignore
+	Params.IgnoreWater = true
+	local Hit = Self.Native.ArrowStick.raycast(Origin, Point - Origin, Params)
+	if not Hit or Hit.Instance:IsDescendantOf(Entry.Model) then return true end
+	if Entry.Kind == "Dinos" then
+		local Rig = Self.Native.View.rigOf(Entry.Model)
+		local Visual = Rig and (Rig.model or Rig.Model)
+		if typeof(Visual) == "Instance" and Hit.Instance:IsDescendantOf(Visual) then return true end
+	end
+	return false
+end
+
+function Suite.TargetPoints(Self, Entry)
+	local Part = Self:Main(Entry)
+	if not Part then return {}, {} end
+	local Heads, Bodies = {}, {}
+	if Entry.Kind == "Players" then
+		local Head = Entry.Model:FindFirstChild("Head")
+		if Head and Head:IsA("BasePart") then table.insert(Heads, Head.Position) end
+		for _, Name in {"UpperTorso", "Torso", "LowerTorso", "RightUpperArm", "LeftUpperArm", "RightUpperLeg", "LeftUpperLeg"} do
+			local Limb = Entry.Model:FindFirstChild(Name)
+			if Limb and Limb:IsA("BasePart") then table.insert(Bodies, Limb.Position) end
+		end
+	else
+		local Zone = Self.Native.Headshots.creatureZone(Entry.Model:GetAttribute("Species"))
+		if Zone then
+			table.insert(Heads, Part.CFrame:PointToWorldSpace(Vector3.new(0, Part.Size.Y * (0.5 - Zone.Top * 0.5), Part.Size.Z * (-0.5 + Zone.Front * 0.5))))
+		end
+		table.insert(Bodies, Part.Position)
+		table.insert(Bodies, Part.CFrame:PointToWorldSpace(Vector3.new(Part.Size.X * 0.2, 0, 0)))
+		table.insert(Bodies, Part.CFrame:PointToWorldSpace(Vector3.new(-Part.Size.X * 0.2, 0, 0)))
+	end
+	if #Bodies == 0 then table.insert(Bodies, Part.Position) end
+	return Heads, Bodies
+end
+
+function Suite.RemoveVisual(Self, Entry)
+	for _, Name in {"Highlight", "Label", "Bar"} do
+		if Entry[Name] then Entry[Name]:Destroy(); Entry[Name] = nil end
+	end
+end
+
+function Suite.Render(Self)
+	local Camera = workspace.CurrentCamera
+	local _, Root = Self:Character()
+	if not Camera or not Root then
+		for _, Entry in Self.Entries do Self:RemoveVisual(Entry) end
+		return
+	end
+	local Center = Camera.ViewportSize / 2
+	Self.Circle.Position = UDim2.fromOffset(Center.X, Center.Y)
+	Self.Circle.Size = UDim2.fromOffset(Self.Settings.Fov * 2, Self.Settings.Fov * 2)
+	Self.Circle.Visible = Self.Flags.Silent == true
+	if os.clock() >= (Self.NextRenderList or 0) then
+		Self.NextRenderList = os.clock() + 0.3
+		local Candidates = {}
+		for Model, Entry in Self.Entries do
+			local Part = Model.Parent and Self:Main(Entry)
+			local Wild = Model:GetAttribute("Owner") == "w"
+			local Enabled = Entry.Kind == "Dinos" and (Wild and Self.Flags.Wild or not Wild and Self.Flags.Tames) or Entry.Kind ~= "Dinos" and Self.Flags[Entry.Kind]
+			local Distance = Part and (Part.Position - Root.Position).Magnitude or math.huge
+			local OnScreen = false
+			if Part then local _, Visible = Camera:WorldToViewportPoint(Part.Position); OnScreen = Visible end
+			if Enabled and Part and Model ~= Player.Character and Distance <= (Self.Settings[Entry.Kind .. "Range"] or 800) and OnScreen then table.insert(Candidates, {Entry = Entry, Distance = Distance}) else Self:RemoveVisual(Entry) end
+		end
+		table.sort(Candidates, function(A, B) return A.Distance < B.Distance end)
+		Self.RenderList = {}
+		for Index, Candidate in Candidates do
+			if Index <= 120 then table.insert(Self.RenderList, Candidate.Entry) else Self:RemoveVisual(Candidate.Entry) end
+		end
+	end
+	for _, Entry in Self.RenderList or {} do
+		local Model = Entry.Model
+		if not Model.Parent then Self:RemoveVisual(Entry); Self.Entries[Model] = nil; continue end
+		local Part = Self:Main(Entry)
+		local Distance = Part and (Part.Position - Root.Position).Magnitude or math.huge
+		local Owner = Model:GetAttribute("Owner")
+		local Wild = Owner == "w" or Owner == nil or Owner == ""
+		local Enabled = Self.Flags[Entry.Kind] == true
+		if Entry.Kind == "Dinos" then Enabled = Wild and Self.Flags.Wild == true or not Wild and Self.Flags.Tames == true end
+		local Health, Maximum = Self:Health(Entry)
+		local Limit = Self.Settings[Entry.Kind .. "Range"] or 800
+		local Dead = Model:GetAttribute("State") == "Dead" or Model:GetAttribute("Alive") == false or Health and Health <= 0 or Entry.DecorKey and Self.Native.Understory.isDepleted(Entry.DecorKey)
+		if not Enabled or not Part or Model == Player.Character or Distance > Limit or Dead and Entry.Kind ~= "Loot" then Self:RemoveVisual(Entry); continue end
+		local Screen, OnScreen = Camera:WorldToViewportPoint(Part.Position)
+		if not OnScreen then Self:RemoveVisual(Entry); continue end
+		local Adornee = Model
+		if Entry.Kind == "Dinos" then
+			local Rig = Self.Native.View.rigOf(Model)
+			local Visual = Rig and (Rig.model or Rig.Model)
+			if typeof(Visual) == "Instance" then Adornee = Visual end
+		end
+		if not Entry.Highlight then
+			Entry.Highlight = Instance.new("Highlight")
+			Entry.Highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+			Entry.Highlight.FillTransparency = 0.82
+			Entry.Highlight.OutlineTransparency = 0.1
+			Entry.Highlight.Parent = Self.Overlay
+		end
+		Entry.Highlight.Adornee = Adornee
+		local Color = Self.AimEntry == Entry and Color3.fromRGB(255, 75, 75) or Color3.new(1, 1, 1)
+		Entry.Highlight.FillColor, Entry.Highlight.OutlineColor = Color, Color
+		if not Entry.Label then
+			Entry.Label = Instance.new("BillboardGui")
+			Entry.Label.AlwaysOnTop = true
+			Entry.Label.Parent = Self.Overlay
+			local Text = Instance.new("TextLabel")
+			Text.Name = "Caption"
+			Text.BackgroundTransparency = 1
+			Text.Size = UDim2.fromScale(1, 1)
+			Text.Font = Enum.Font.GothamMedium
+			Text.TextColor3 = Color3.new(1, 1, 1)
+			Text.TextStrokeTransparency = 0.35
+			Text.Parent = Entry.Label
+		end
+		local Name = Model:GetAttribute("TameName")
+		if type(Name) ~= "string" or Name == "" then Name = Model:GetAttribute("Title") or Model:GetAttribute("NodeType") or (Model:GetAttribute("DecorTree") and "Tree") or (Model:GetAttribute("DecorRock") and "Rock") or Model.Name end
+		local Level = Model:GetAttribute("Level")
+		local Text = tostring(Name) .. (Level and " · Lv " .. Level or "") .. string.format(" · %.0f studs", Distance)
+		if Entry.Kind == "Players" then
+			local Item = Model:GetAttribute("Item")
+			local Definition = type(Item) == "string" and Self.Native.Items.get(Item)
+			if Definition then Text ..= "\n" .. Definition.name end
+		elseif Entry.Kind == "Dinos" then
+			Text ..= "\n" .. tostring(Model:GetAttribute("State") or "") .. (Wild and " · Wild" or " · " .. tostring(Model:GetAttribute("OwnerName") or Owner))
+		end
+		local Size = math.floor(14 * math.clamp(1 / (1 + Distance / 1200), 0.68, 1))
+		if Text ~= Entry.LastText or Size ~= Entry.LastSize then
+			Entry.TextWidth = TextService:GetTextSize(Text, Size, Enum.Font.GothamMedium, Vector2.new(500, 100)).X + 12
+			Entry.LastText, Entry.LastSize = Text, Size
+		end
+		Entry.Label.Adornee = Part
+		Entry.Label.StudsOffsetWorldSpace = Vector3.new(0, -Part.Size.Y / 2 - 1.3, 0)
+		Entry.Label.Size = UDim2.fromOffset(Entry.TextWidth, Text:find("\n", 1, true) and 40 or 22)
+		Entry.Label.Caption.Text, Entry.Label.Caption.TextSize = Text, Size
+		if Health and Maximum and Maximum > 0 and (Entry.Kind == "Players" or Entry.Kind == "Dinos") then
+			if not Entry.Bar then
+				Entry.Bar = Instance.new("Frame")
+				Entry.Bar.BackgroundColor3 = Color3.new(0, 0, 0)
+				Entry.Bar.BackgroundTransparency = 0.4
+				Entry.Bar.BorderSizePixel = 0
+				Entry.Bar.Parent = Self.Overlay
+				local Fill = Instance.new("Frame")
+				Fill.Name = "Fill"
+				Fill.AnchorPoint = Vector2.new(0, 1)
+				Fill.Position = UDim2.fromScale(0, 1)
+				Fill.BackgroundTransparency = 0.25
+				Fill.BorderSizePixel = 0
+				Fill.Parent = Entry.Bar
+			end
+			local Height = Entry.Kind == "Players" and math.max(5, Model:GetExtentsSize().Y) or Part.Size.Y
+			local Top = Camera:WorldToViewportPoint(Part.Position + Vector3.new(0, Height / 2, 0))
+			local Bottom = Camera:WorldToViewportPoint(Part.Position - Vector3.new(0, Height / 2, 0))
+			local Fraction = math.clamp(Health / Maximum, 0, 1)
+			local Pixels = math.abs(Bottom.Y - Top.Y)
+			Entry.Bar.Position = UDim2.fromOffset(Screen.X - Pixels * 0.28 - 7, math.min(Top.Y, Bottom.Y))
+			Entry.Bar.Size = UDim2.fromOffset(4, Pixels)
+			Entry.Bar.Fill.Size = UDim2.fromScale(1, Fraction)
+			Entry.Bar.Fill.BackgroundColor3 = Color3.fromRGB(235, 70, 70):Lerp(Color3.fromRGB(75, 225, 115), Fraction)
+		elseif Entry.Bar then Entry.Bar:Destroy(); Entry.Bar = nil end
+	end
+end
+
+function Suite.Intercept(Self, Origin, Point, Velocity, Speed, Gravity, Drag, Lifetime)
+	if Speed <= 0 then return end
+	local function Required(Time)
+		local Delta = Point + Velocity * Time - Origin
+		if Drag <= 0.000001 then return Delta / Time - Gravity * (Time * 0.5) end
+		local Terminal = Gravity / Drag
+		return Terminal + (Delta - Terminal * Time) * (Drag / (1 - math.exp(-Drag * Time)))
+	end
+	local PreviousTime = 0.001
+	local Maximum = math.min(Lifetime or 8, 12)
+	for Index = 1, 80 do
+		local Time = 0.001 + Maximum * (Index / 80) ^ 1.5
+		if Required(Time).Magnitude <= Speed then
+			local Low, High = PreviousTime, Time
+			for _ = 1, 20 do
+				local Middle = (Low + High) / 2
+				if Required(Middle).Magnitude > Speed then Low = Middle else High = Middle end
+			end
+			return Required(High).Unit, High
+		end
+		PreviousTime = Time
+	end
+end
+
+function Suite.AimCandidates(Self, Origin)
+	if Self.TameAim and Self.TameAim.Model.Parent then return {Self.TameAim} end
+	local Camera = workspace.CurrentCamera
+	if not Camera then return {} end
+	local Center = Camera.ViewportSize / 2
+	local Candidates = {}
+	for _, Entry in Self.Entries do
+		local Allowed = Entry.Kind == "Players" and Self.Settings.AimPlayers or Entry.Kind == "Dinos" and (Entry.Model:GetAttribute("Owner") == "w" and Self.Settings.AimWild or Entry.Model:GetAttribute("Owner") ~= "w" and Self.Settings.AimTames)
+		local Part = Allowed and Self:Main(Entry)
+		if Part and Self:Hostile(Entry, Self.Settings.AimWild) and (Part.Position - Origin).Magnitude <= Self.Settings.AimRange then
+			local Screen, Visible = Camera:WorldToViewportPoint(Part.Position)
+			local Distance = (Vector2.new(Screen.X, Screen.Y) - Center).Magnitude
+			if Visible and Distance <= Self.Settings.Fov then table.insert(Candidates, {Entry = Entry, Cost = Distance}) end
+		end
+	end
+	table.sort(Candidates, function(A, B) return A.Cost < B.Cost end)
+	local Result = {}
+	for Index = 1, math.min(#Candidates, 12) do table.insert(Result, Candidates[Index].Entry) end
+	return Result
+end
+
+function Suite.ShotSolution(Self, Origin, Definition, Charge, Shot)
+	if not Self:CanAct() or not Self.Flags.Silent and not Self.TameAim then return end
+	if Shot and not Self.TameAim and math.random(1, 100) > Self.Settings.HitChance then return end
+	local HeadFirst = not Self.TameAim and (not Shot or math.random(1, 100) <= Self.Settings.HeadChance)
+	local Speed = Self.Native.Projectile.launchSpeed(Charge or 1, Definition.speedMin or 0, Definition.speedMax or 0)
+	local Gravity = Self.Native.RangedDefs.gravityFor(Definition)
+	local Drag = Self.Native.RangedDefs.drag()
+	for _, Entry in Self:AimCandidates(Origin) do
+		local Heads, Bodies = Self:TargetPoints(Entry)
+		local Points = {}
+		if HeadFirst then for _, Point in Heads do table.insert(Points, Point) end end
+		local Offset = #Bodies > 0 and math.random(1, #Bodies) or 1
+		for Index = 1, #Bodies do table.insert(Points, Bodies[(Index + Offset - 2) % #Bodies + 1]) end
+		if not HeadFirst and not Self.TameAim then for _, Point in Heads do table.insert(Points, Point) end end
+		for _, Point in Points do
+			if (Point - Origin).Magnitude > (Definition.maxRange or 1000) then continue end
+			if not Self:Visible(Entry, Origin, Point) then continue end
+			local Direction, Flight
+			if Definition.hitscan then
+				Direction, Flight = (Point - Origin).Unit, 0
+			else
+				Direction, Flight = Self:Intercept(Origin, Point, Entry.Velocity or Vector3.zero, Speed, Gravity, Drag, Definition.lifetime)
+			end
+			if not Direction or Flight * Speed > (Definition.maxRange or 2000) * 2 then continue end
+			local Clear = true
+			if Flight > 0 then
+				local Previous = Origin
+				for Index = 1, 12 do
+					local Position = Self.Native.Projectile.position(Origin, Direction * Speed, Gravity, Drag, Flight * Index / 12)
+					if not Self:Visible(Entry, Previous, Position) then Clear = false; break end
+					Previous = Position
+				end
+			end
+			if Clear then return {Entry = Entry, Origin = Origin, Direction = Direction, Point = Point + (Entry.Velocity or Vector3.zero) * Flight, Speed = Speed, Flight = Flight, Until = os.clock() + 0.15} end
+		end
+	end
+end
+
+function Suite.Redirect(Self, Name, Args)
+	if Name ~= "FireGun" and Name ~= "Fire" then return end
+	Self.Shot = nil
+	local Definition, Row, Snapshot = Self:Held()
+	local Profile = Definition and Definition.ranged
+	if not Profile or not Row or Snapshot.active ~= Args[1] or Name == "FireGun" and Profile.kind ~= "gun" or Name == "Fire" and Profile.kind ~= "fire" then return end
+	local Start = Name == "FireGun" and 2 or 3
+	local Sequence = Name == "FireGun" and 9 or 10
+	local CameraIndex = Name == "FireGun" and 11 or 12
+	if Args.n < CameraIndex + 6 then return end
+	for Index = Start, Start + 5 do if type(Args[Index]) ~= "number" then return end end
+	local Origin = Vector3.new(Args[Start], Args[Start + 1], Args[Start + 2])
+	local OriginalDirection = Vector3.new(Args[Start + 3], Args[Start + 4], Args[Start + 5])
+	local Charge = Name == "Fire" and Args[9] or 1
+	local Solution = Self:ShotSolution(Origin, Profile, Charge, true)
+	if not Solution then return end
+	local Camera = workspace.CurrentCamera
+	local CameraDirection = (Solution.Point - Camera.CFrame.Position).Unit
+	Args[Start + 3], Args[Start + 4], Args[Start + 5] = Solution.Direction.X, Solution.Direction.Y, Solution.Direction.Z
+	Args[CameraIndex], Args[CameraIndex + 1], Args[CameraIndex + 2] = Camera.CFrame.Position.X, Camera.CFrame.Position.Y, Camera.CFrame.Position.Z
+	Args[CameraIndex + 3], Args[CameraIndex + 4], Args[CameraIndex + 5] = CameraDirection.X, CameraDirection.Y, CameraDirection.Z
+	Args[CameraIndex + 6] = math.clamp((Solution.Point - Camera.CFrame.Position).Magnitude, 0, 10000)
+	Solution.Id = Args[Sequence]
+	Solution.Hitscan = Profile.hitscan
+	Solution.OriginalDirection = OriginalDirection
+	Self.Shot = Solution
+	Self.AimEntry = Solution.Entry
+	Self.Redirected = (Self.Redirected or 0) + 1
+end
+
+function Suite.Install(Self, Table, Key, Build)
+	local Original = Table[Key]
+	assert(type(Original) == "function", "Native function unavailable: " .. Key)
+	local Wrapper = Build(Original)
+	table.insert(Self.Hooks, {Table = Table, Key = Key, Original = Original, Wrapper = Wrapper})
+	Table[Key] = Wrapper
+end
+
+function Suite.InstallCombat(Self)
+	Self:Install(Self.Native.Net, "fire", function(Original)
+		return function(Name, ...)
+			if Self.Dead or Name ~= "Fire" and Name ~= "FireGun" or not Self.Flags.Silent and not Self.TameAim then return Original(Name, ...) end
+			local Args = table.pack(...)
+			local Success, Failure = pcall(Self.Redirect, Self, Name, Args)
+			if not Success then
+				Self.CombatStatus = "Aim integration: " .. tostring(Failure)
+				return Original(Name, ...)
+			end
+			return Original(Name, table.unpack(Args, 1, Args.n))
+		end
+	end)
+	Self:Install(Self.Native.ProjectileView, "predict", function(Original)
+		return function(Id, Visual, Origin, Velocity, ...)
+			local Shot = Self.Shot
+			if not Self.Dead and Shot and Shot.Id == Id and os.clock() <= Shot.Until then Origin, Velocity = Shot.Origin, Shot.Direction * Shot.Speed end
+			return Original(Id, Visual, Origin, Velocity, ...)
+		end
+	end)
+	Self:Install(Self.Native.Camera, "shake", function(Original)
+		return function(...)
+			if not Self.Dead and Self.Flags.NoShake then return end
+			return Original(...)
+		end
+	end)
+	Self:Install(Self.Native.WeaponMath, "spreadDirs", function(Original)
+		return function(Direction, ...)
+			local Shot = Self.Shot
+			if not Self.Dead and Shot and Shot.Hitscan and not Shot.TraceUsed and os.clock() <= Shot.Until and (Direction - Shot.OriginalDirection).Magnitude < 0.0001 then Direction = Shot.Direction; Shot.TraceUsed = true end
+			return Original(Direction, ...)
+		end
+	end)
+end
+
+function Suite.Attack(Self)
+	if not Self:CanAct() or Self.DrawUntil or Player:GetAttribute("RidingId") ~= nil or os.clock() < (Self.NextSwing or 0) then return false end
+	local Definition = Self:Held()
+	local Weapon = Definition and Definition.weapon or Self.Native.Items.FISTS
+	if Definition and not Definition.weapon then return false end
+	local Character, Root = Self:Character()
+	if Character:HasTag("UsingSkill") then return false end
+	local Target, Point, Distance
+	for _, Kind in {"Players", "Dinos"} do
+		if Kind == "Players" and not Self.Flags.MeleePlayers or Kind == "Dinos" and not Self.Flags.MeleeDinos then continue end
+		local Candidate, CandidatePoint, CandidateDistance = Self:Nearest(Kind, Weapon.reach, function(Entry) return (not Self.Flags.AutoTame or Entry ~= Self.TameTarget) and Self:Hostile(Entry, true) end)
+		if Candidate and (not Distance or CandidateDistance < Distance) then Target, Point, Distance = Candidate, CandidatePoint, CandidateDistance end
+	end
+	if not Target then return false end
+	local Head = Character:FindFirstChild("Head") or Root
+	local Delta = Point - Head.Position
+	if Delta.Magnitude < 0.05 or not Self:Visible(Target, Head.Position, Point) then return false end
+	local Direction = Delta.Unit
+	local BodyAngle = math.deg(math.acos(math.clamp(Root.CFrame.LookVector:Dot(Direction), -1, 1)))
+	if Distance > (Self.Native.Balance.Combat.CloseRange or 3) and BodyAngle > Self.Native.Balance.Combat.AimBodyMaxAngle then Self.CombatStatus = "Melee target outside native facing limit"; return false end
+	Self.NextSwing = os.clock() + Weapon.swingInterval
+	Self.Native.Net.fire("Strike", Target.Kind == "Players" and "survivor" or "creature", Target.Id, Direction.X, Direction.Y, Direction.Z, workspace:GetServerTimeNow())
+	Self.CombatStatus = "Melee → " .. Target.Model.Name
+	return true
+end
+
+function Suite.PickVisible(Self, Frame, Size)
+	local Character, Root = Self:Character()
+	if not Root then return false end
+	local Head = Character:FindFirstChild("Head")
+	local Origins, Ends = Self.Native.PickRules.sightRays(Root.Position, Head and Head.Position, Frame, Size)
+	local Include = {workspace.Terrain}
+	local Structures = workspace:FindFirstChild("BadWaveStructures")
+	if Structures then table.insert(Include, Structures) end
+	local Params = RaycastParams.new()
+	Params.FilterType = Enum.RaycastFilterType.Include
+	Params.FilterDescendantsInstances = Include
+	Params.IgnoreWater = true
+	for Index, Origin in Origins do
+		local Delta = Ends[Index] - Origin
+		if Delta.Magnitude < 0.05 or not workspace:Raycast(Origin, Delta, Params) then return true end
+	end
+	return false
+end
+
+function Suite.Harvest(Self)
+	if not Self.Flags.Harvest or not Self:CanAct() or Self.DrawUntil or Player:GetAttribute("RidingId") ~= nil or os.clock() < (Self.NextSwing or 0) then return false end
+	local Definition, Row = Self:Held()
+	local Tool = Definition and Definition.tool or Self.Native.Items.HANDS
+	if Definition and not Definition.tool then return false end
+	if Row and type(Row.d) == "number" and Row.d <= 0 then Self.Status = "Harvest paused: tool broken"; return false end
+	if Tool.key == "Chainsaw" then
+		local Ready = Self.Native.Chainsaw.ready(Tool, Row.ma, Row.m, Self:Count(Tool.fuelItem, "inv") + Self:Count(Tool.fuelItem, "hotbar"))
+		if not Ready then Self.Status = "Harvest paused: chainsaw needs gasoline"; return false end
+	end
+	local _, Root = Self:Character()
+	local Reach = Self.Native.Balance.Harvest.Reach
+	local Best, BestDistance, Pick, Key, Plant
+	for _, Entry in Self.Entries do
+		if Entry.Kind ~= "Resources" or not Entry.Model.Parent or Entry.Id == nil or Entry.Model:GetAttribute("Alive") == false then continue end
+		local NodeType = Entry.Model:GetAttribute("NodeType")
+		if next(Self.ResourceTypes) and not Self.ResourceTypes[NodeType] then continue end
+		local IsPick = Self.Native.Harvest.PICK_TYPES[NodeType] and not (Self.Native.Harvest.SICKLE_TYPES[NodeType] and Tool.key == "MetalSickle")
+		if not IsPick and not Self.Native.Harvest.yieldsAnything(NodeType, Tool.key) then continue end
+		local Point = Self:Point(Entry, Root.Position)
+		local Distance = Point and (Point - Root.Position).Magnitude
+		if Distance and Distance <= (IsPick and Self.Native.Balance.Harvest.PickRadius or Reach) and (not BestDistance or Distance < BestDistance) and Self:Visible(Entry, Root.Position + Vector3.new(0, 1.5, 0), Point) then Best, BestDistance, Pick = Entry, Distance, IsPick end
+	end
+	for _, Item in Self.Native.Understory.minablesNear(Root.Position, Reach) do
+		if not Self.Native.Understory.isDepleted(Item.key) and (not BestDistance or Item.dist < BestDistance) and (not next(Self.ResourceTypes) or Self.ResourceTypes.Rock) and Self.Native.Harvest.yieldsAnything("Rock", Tool.key) and Self:Visible({Model = Item.inst, Kind = "Resources"}, Root.Position + Vector3.new(0, 1.5, 0), Item.q) then Best, BestDistance, Key, Pick = nil, Item.dist, Item.key, false end
+	end
+	for _, Item in Self.Native.Understory.treesNear(Root.Position, Reach) do
+		if not Self.Native.Understory.isDepleted(Item.key) and (not BestDistance or Item.dist < BestDistance) and (not next(Self.ResourceTypes) or Self.ResourceTypes.Tree) and Self.Native.Harvest.yieldsAnything("Tree", Tool.key) and Self:Visible({Model = Item.inst, Kind = "Resources"}, Root.Position + Vector3.new(0, 1.5, 0), Item.q) then Best, BestDistance, Key, Pick = nil, Item.dist, Item.key, false end
+	end
+	if not next(Self.ResourceTypes) or Self.ResourceTypes.Bush then
+		local Decor = Self.Native.Balance.Harvest.DecorPick
+		for _, Item in Self.Native.Understory.pickablesNear(Root.Position, Self.Native.Balance.Harvest.PickRadius, Decor.PlantRadius, Decor.PlantHeight) do
+			if not Self.Native.Understory.isDepleted(Item.key) and (not BestDistance or Item.dist < BestDistance) and Self:PickVisible(CFrame.new(Item.g + Vector3.new(0, Decor.PlantHeight / 2, 0)), Vector3.new(Decor.PlantRadius * 2, Decor.PlantHeight, Decor.PlantRadius * 2)) then Best, Key, BestDistance, Plant, Pick = nil, nil, Item.dist, Item, true end
+		end
+	end
+	if not Best and not Key and not Plant then return false end
+	Self.NextSwing = os.clock() + (Pick and Self.Native.Items.HANDS.swingInterval or Tool.swingInterval)
+	if Plant then
+		Self.Native.Net.fire("DecorPick", Plant.cx, Plant.cz, Plant.li, Plant.n, Tool.key == "MetalSickle")
+	elseif Key then
+		local Name, Args = Self.Native.RegionRock.mineCall(Key)
+		if Name then Self.Native.Net.fire(Name, table.unpack(Args)) end
+	else
+		Self.Native.Net.fire("Harvest", Best.Id, Pick == true)
+	end
+	Self.Status = "Harvesting with " .. Tool.key
+	return true
+end
+
+function Suite.Open(Self, Entry, Id)
+	if not Self:InventoryReady() then return end
+	local Snapshot = Self.Native.Inventory.snapshot()
+	if not Snapshot or not Id then return end
+	if Snapshot.ext and Snapshot.ext.id == Id then Self.OpenedFor = Id; return Snapshot end
+	if Self.Native.Inventory.isOpen() and Snapshot.ext and Snapshot.ext.id ~= Self.OpenedFor then Self.InventoryStatus = "Close the other inventory to resume"; return end
+	local _, Root = Self:Character()
+	local Point = Root and Self:Point(Entry, Root.Position)
+	if not Point or (Point - Root.Position).Magnitude > Self.Native.Balance.Inventory.InteractReach then Self.InventoryStatus = "Move within inventory interaction range"; return end
+	if Self:Send("OpenContainer", 2, "OpenContainer", Id) then Self.OpenedFor = Id; Self.InventoryStatus = "Waiting for container contents" end
+end
+
+function Suite.FindItem(Self, Predicate, Containers)
+	local Snapshot = Self.Native.Inventory.snapshot()
+	for _, Container in Containers or {"inv", "hotbar"} do
+		for _, Row in Snapshot and Snapshot.c and Snapshot.c[Container] or {} do
+			if Row.q > 0 and Predicate(Row, Self.Native.Items.get(Row.i)) then return Row, Container end
+		end
+	end
+end
+
+function Suite.Taming(Self)
+	if not Self.Flags.AutoTame or not Self:CanAct(true) then
+		if Self.TameAim or Self.DrawUntil then Self:Input("PrimaryFire", false); Self.DrawUntil = nil end
+		Self.TameAim = nil
+		Self.TameTarget = nil
+		return false
+	end
+	local _, Root = Self:Character()
+	local Target = Self.TameTarget
+	local function Eligible(Entry)
+		local Model = Entry.Model
+		local Level = tonumber(Model:GetAttribute("Level")) or 0
+		local Species = Model:GetAttribute("Species")
+		local Profile = Self.Native.TameMath.species(Species)
+		return Model:GetAttribute("Owner") == "w" and Model:GetAttribute("State") ~= "Dead" and Level >= Self.Settings.TameLevel and (Self.Settings.TameSpecies == "Any knockout species" or Self.Settings.TameSpecies == Species) and Profile and Profile.method == "Knockout"
+	end
+	local Main = Target and Self:Main(Target)
+	if not Target or not Main or not Target.Model.Parent or not Eligible(Target) or (Main.Position - Root.Position).Magnitude > Self.Settings.TameRange then
+		Self.TameAim = nil
+		Self:RestoreInventory()
+		Target = Self:Nearest("Dinos", Self.Settings.TameRange, Eligible)
+		Self.TameTarget = Target
+	end
+	if not Target then Self.TameStatus = "No eligible knockout tame nearby"; return false end
+	local Model = Target.Model
+	local Profile = Self.Native.TameMath.species(Model:GetAttribute("Species"))
+	if Model:GetAttribute("State") ~= "Unconscious" then
+		Self.TameStatus = "Tame target: " .. Model.Name .. " · equip a tranquilizer"
+		if not Self.Flags.AutoKnockout or not Self:CanAct() or os.clock() < (Self.NextTameShot or 0) then return false end
+		local Definition = Self:Held()
+		local Ranged = Definition and Definition.ranged
+		local State = Self.Native.Ranged.state()
+		local Ammo = Ranged and Ranged.ammo and Ranged.ammo[State.ammo or 1]
+		if not Ranged or not Ammo or (Ammo.torporMult or 0) <= 0 then Self.TameStatus = "Select tranquilizer ammunition; automatic knockout paused"; return false end
+		local Health = Self:Health(Target)
+		local Torpor, Maximum = Model:GetAttribute("Torpor"), Model:GetAttribute("MaxTorpor")
+		if not Health or type(Torpor) ~= "number" or type(Maximum) ~= "number" then Self.TameStatus = "Waiting for target health and torpor"; return false end
+		if Health <= (Ammo.damage or 0) * 1.5 then Self.TameStatus = "Target health too low for another safe shot"; return false end
+		if Self.DrawUntil then
+			if os.clock() >= Self.DrawUntil then
+				Self:Input("PrimaryFire", false)
+				Self.DrawUntil = nil
+				Self.NextTameShot = os.clock() + math.max(1, Ammo.delaySeconds or 0) + (Self.Shot and Self.Shot.Flight or 0)
+			end
+			return true
+		end
+		if State.reloading or (State.readyIn or 0) > 0 then Self.TameStatus = "Waiting for native reload/cooldown"; return false end
+		Self.TameAim = Target
+		local Solution = Self:ShotSolution((Player.Character:FindFirstChild("Head") or Root).Position, Ranged, 1, false)
+		if not Solution then Self.TameStatus = "No clear tranquilizer trajectory"; return false end
+		Self:Input("PrimaryFire", true)
+		Self.DrawUntil = os.clock() + math.max(0.06, Ranged.fullDraw or 0)
+		Self.TameStatus = "Knocking out " .. Model.Name .. " with native weapon input"
+		return true
+	end
+	Self.TameAim = nil
+	Self:Release()
+	local Progress = tonumber(Model:GetAttribute("TameProgress")) or 0
+	Self.TameStatus = string.format("%s · %.1f%% · next food %.0fs", Model.Name, Progress * 100, tonumber(Model:GetAttribute("TameEatIn")) or 0)
+	local Snapshot = Self:Open(Target, Model:GetAttribute("TameContainerId"))
+	if not Snapshot then return true end
+	if Snapshot.ext.kind ~= "taming" or Snapshot.ext.creature ~= Target.Id then return true end
+	local Torpor, Maximum = tonumber(Model:GetAttribute("Torpor")), tonumber(Model:GetAttribute("MaxTorpor"))
+	if Torpor and Maximum and Torpor < Maximum * 0.45 and os.clock() >= (Self.NextNarcotic or 0) then
+		local Row = Self:FindItem(function(Item) return table.find(Self.Native.Balance.Torpor.FeedItems, Item.i) ~= nil and (Item.i:find("narc", 1, true) ~= nil or Item.i:find("drowse", 1, true) ~= nil) end, {"ext"})
+		if not Row then
+			local Narcotic, Container = Self:FindItem(function(Item) return table.find(Self.Native.Balance.Torpor.FeedItems, Item.i) ~= nil and (Item.i:find("narc", 1, true) ~= nil or Item.i:find("drowse", 1, true) ~= nil) end)
+			if Narcotic then return Self:Transfer(Container, Narcotic, "ext", 1) end
+		else
+			Self.Native.Inventory.use("ext", Row.s)
+			Self.NextNarcotic = os.clock() + 8
+			return true
+		end
+	end
+	local Food = Self.Native.TameMath.nextFood(Profile, function(Item) return Self:Count(Item) + Self:Count(Item, "hotbar") end)
+	if not Food then Self.TameStatus ..= " · no suitable food owned"; return true end
+	if Self:Count(Food.item, "ext") < 2 then
+		local Row, Container = Self:FindItem(function(Item) return Item.i == Food.item end)
+		if Row then
+			local Required = Self.Native.TameMath.required(Profile, Model:GetAttribute("Level") or 1)
+			local Quantity = math.clamp(math.ceil(Required * (1 - Progress) / Food.affinity), 1, 20)
+			Self:Transfer(Container, Row, "ext", Quantity)
+		end
+	end
+	return true
+end
+
+function Suite.Crops(Self)
+	if not Self.Flags.Crops or not Self:CanAct(true) then return false end
+	local Plot = Self:Nearest("Loot", Self.Native.Balance.Inventory.InteractReach, function(Entry) return Self.Native.Farm.isPlot(Entry.Model:GetAttribute("StructId")) and Self.Native.Tribes.isMine(Entry.Model:GetAttribute("Owner")) and os.clock() >= (Self.Cooldowns["Plot" .. Entry.Id] or 0) end)
+	if not Plot then return false end
+	local Model = Plot.Model
+	local Snapshot = Self:Open(Plot, Model:GetAttribute("ContainerId"))
+	if not Snapshot or not Self.Native.Farm.isPlot(Snapshot.ext.struct) then return true end
+	local EmptyWater = Self:FindItem(function(Row) return Self.Native.Farm.isWaterContainer(Row.i) and (tonumber(Row.d) or 0) <= 0 end, {"ext"})
+	if EmptyWater then Self:Transfer("ext", EmptyWater, "inv", 1); return true end
+	local Crop = Self:FindItem(function(Row) return not Self.Native.Farm.isSeed(Row.i) and not Self.Native.Farm.isFertilizer(Row.i) and not Self.Native.Farm.isWaterContainer(Row.i) end, {"ext"})
+	if Crop then Self:Transfer("ext", Crop, "inv", Crop.q); return true end
+	if Model:GetAttribute("FarmSeed") == nil then
+		local Seed, Container = Self:FindItem(function(Row) return Self.Native.Farm.fits(Model:GetAttribute("StructId"), Row.i) and (Self.Settings.Seed == "Any compatible seed" or Self.Settings.Seed == Row.i) end)
+		if Seed then Self:Transfer(Container, Seed, "ext", 1); return true end
+	end
+	if (tonumber(Model:GetAttribute("FarmFert")) or 0) < 1000 and not Self:FindItem(function(Row) return Self.Native.Farm.isFertilizer(Row.i) end, {"ext"}) then
+		local Fertilizer, Container = Self:FindItem(function(Row) return Self.Native.Farm.isFertilizer(Row.i) end)
+		if Fertilizer then Self:Transfer(Container, Fertilizer, "ext", 1); return true end
+	end
+	if (tonumber(Model:GetAttribute("FarmWater")) or 0) < (tonumber(Model:GetAttribute("FarmWaterMax")) or 100) * 0.5 then
+		local Water, Container = Self:FindItem(function(Row) return Self.Native.Farm.isWaterContainer(Row.i) and (tonumber(Row.d) or 0) > 0 end)
+		if Water then Self:Transfer(Container, Water, "ext", 1); return true end
+	end
+	Self.Status = "Crop plot tended; growth remains native"
+	Self.Cooldowns["Plot" .. Plot.Id] = os.clock() + 5
+	Self:RestoreInventory()
+	return true
+end
+
+function Suite.TameAction(Self, Action, Value)
+	local Entry = Self.SelectedTame and Self.Creatures[Self.SelectedTame]
+	if not Entry or not Entry.Model.Parent or not Self.Native.Tribes.isMine(Entry.Model:GetAttribute("Owner")) then Self.TameStatus = "Select one of your loaded tames"; return end
+	local TameId = Entry.Model:GetAttribute("TameId")
+	local _, Root = Self:Character()
+	local Point = Root and Self:Point(Entry, Root.Position)
+	if not TameId or not Point or (Point - Root.Position).Magnitude > Self.Native.Balance.Tames.ActionReach then Self.TameStatus = "Move within tame order range"; return end
+	local Key = TameId .. ":" .. Action
+	local Order = Self.Orders[Key] or {Entry = Entry, Id = TameId, Action = Action}
+	Order.Value, Order.Until = Value, os.clock() + 6
+	Self.Orders[Key] = Order
+	Self:FlushOrders()
+end
+
+function Suite.FlushOrders(Self)
+	if not Self:CanAct(true) then return end
+	local _, Root = Self:Character()
+	for Key, Order in Self.Orders do
+		local Model = Order.Entry.Model
+		local Point = Model.Parent and Self:Point(Order.Entry, Root.Position)
+		if not Point or not Self.Native.Tribes.isMine(Model:GetAttribute("Owner")) or (Point - Root.Position).Magnitude > Self.Native.Balance.Tames.ActionReach or os.clock() > Order.Until then
+			Self.Orders[Key] = nil
+			Self.TameStatus = "Tame order not confirmed; native state retained"
+			continue
+		end
+		local Mask = Model:GetAttribute("HarvestFilter") or 0
+		local Expected = Order.Value
+		if Order.Sent then Expected = Order.SentValue end
+		local Confirmed = Order.Action == "autoFarm" and Self.Native.Filter.autoFarm(Mask, Model:GetAttribute("Species")) == Expected or Order.Action == "harvestFilter" and bit32.band(Mask, Self.Native.Filter.SWITCHES) == Expected
+		if Order.Action == "feed" and Order.Before then Confirmed = Self:Count(Expected) + Self:Count(Expected, "hotbar") < Order.Before end
+		if Confirmed then
+			if Expected == Order.Value then Self.Orders[Key] = nil; Self.TameStatus = "Native tame order confirmed"; continue end
+			Order.Sent, Order.SentValue = nil, nil
+		end
+		if not Order.Sent and os.clock() >= (Self.NextOrder or 0) then
+			Order.Sent = true
+			Order.SentValue = Order.Value
+			if Order.Action == "feed" then Order.Before = Self:Count(Order.Value) + Self:Count(Order.Value, "hotbar") end
+			Self.Native.Net.fire("TameAction", Order.Id, Order.Action, Order.Value)
+			Self.NextOrder = os.clock() + 0.65
+			Self.TameStatus = "Order sent; waiting for the native tame state"
+		end
+	end
+end
+
+function Suite.Utility(Self)
+	if not Self:CanAct() then Self:Input("Sprint", false); return end
+	local Character, Root, Humanoid = Self:Character()
+	Self:Input("Sprint", Self.Flags.Sprint == true and Humanoid.MoveDirection.Magnitude > 0.1 and Player:GetAttribute("RidingId") == nil)
+	if Self.Flags.Jump and Humanoid.MoveDirection.Magnitude > 0.1 and Humanoid.FloorMaterial ~= Enum.Material.Air then
+		local Params = RaycastParams.new()
+		Params.FilterType = Enum.RaycastFilterType.Exclude
+		Params.FilterDescendantsInstances = {Character}
+		local Wall = workspace:Raycast(Root.Position, Humanoid.MoveDirection * 3, Params)
+		if Wall and Wall.Normal.Y < 0.5 then Humanoid.Jump = true end
+	end
+	if Self.Flags.Pickup then
+		local Bag = Self:Nearest("Loot", Self.Native.Balance.Inventory.InteractReach, function(Entry) return Entry.Model:GetAttribute("ContainerKind") == "bag" end)
+		if Bag then Self:Send("Pickup", 1.5, "PickUpAllNearby", Bag.Id) end
+	end
+	local Entry = Self.SelectedTame and Self.Creatures[Self.SelectedTame]
+	if Self.Flags.AutoMount and Player:GetAttribute("RidingId") == nil then
+		Entry = Entry or Self:Nearest("Dinos", Self.Native.Balance.Riding.MountReach, function(Item) return Self.Native.Tribes.isMine(Item.Model:GetAttribute("Owner")) end)
+		local Model = Entry and Entry.Model
+		local Point = Entry and Self:Point(Entry, Root.Position)
+		if Model and Point and (Point - Root.Position).Magnitude <= Self.Native.Balance.Riding.MountReach and Model:GetAttribute("Baby") ~= true and Model:GetAttribute("State") ~= "Dead" and Model:GetAttribute("State") ~= "Unconscious" and Model:GetAttribute("RiderId") == nil and Self.Native.RideDefs.mountable(Model:GetAttribute("Species"), Model:GetAttribute("Saddled") == true) then Self:Send("Mount", 3, "Mount", Entry.Id) end
+	end
+	if Self.Flags.MountAttack and Player:GetAttribute("RidingId") ~= nil then
+		local Ridden = Self.Creatures[Player:GetAttribute("RidingId")]
+		local Definition = Ridden and Self.Native.Creatures.get(Ridden.Model:GetAttribute("Species"))
+		local Reach = Definition and Definition.attackReach
+		local Target = Reach and Self:Nearest("Dinos", Reach, function(Item) return Self:Hostile(Item, true) end)
+		if Target and os.clock() >= (Self.NextMountedInput or 0) and Self:Visible(Target, Root.Position, Self:Main(Target).Position) then
+			Self:Input("MountPrimary", true)
+			Self:Input("MountPrimary", false)
+			Self.NextMountedInput = os.clock() + Self.Native.RideDefs.attackCooldown(Definition, Ridden.Model:GetAttribute("Stance"))
+		end
+	end
+	if Self.Flags.FeedTame and Entry and Entry.Model:GetAttribute("State") ~= "Dead" then
+		local Definition = Self.Native.Creatures.get(Entry.Model:GetAttribute("Species"))
+		local Health, Maximum = Self:Health(Entry)
+		if Definition and Health and Maximum and Health < Maximum * 0.8 then
+			local Foods = Self.Native.Feed.foods(Definition, Entry.Model:GetAttribute("Baby") == true and 0.5 or 1)
+			for _, Food in Foods do
+				if Self:Count(Food.item) + Self:Count(Food.item, "hotbar") > 0 and os.clock() >= (Self.NextTameFeed or 0) then Self:TameAction("feed", Food.item); Self.NextTameFeed = os.clock() + 10; break end
+			end
+		end
+	end
+end
+
+function Suite.Step(Self)
+	if not Self.Ready or Self.Dead then return end
+	local _, Root = Self:Character()
+	if not Root then Self:RestoreInventory(); Self.TameTarget = nil; Self.TameAim = nil; return end
+	local Now = os.clock()
+	for Model, AddedAt in Self.PendingModels do
+		Self:Track(Model)
+		if Self.Entries[Model] or not Model.Parent or Now - AddedAt > 5 then Self.PendingModels[Model] = nil end
+	end
+	for _, Entry in Self.Entries do
+		local Part = Entry.Model.Parent and Self:Main(Entry)
+		if Part and (Entry.Kind == "Players" or Entry.Kind == "Dinos") then
+			local Delta = Entry.LastPoint and Part.Position - Entry.LastPoint
+			local Dt = Entry.LastAt and Now - Entry.LastAt
+			if Delta and Dt and Dt > 0 and Delta.Magnitude < 40 then
+				local Velocity = Delta / Dt
+				Entry.Velocity = Velocity.Magnitude <= 250 and (Entry.Velocity or Velocity):Lerp(Velocity, 0.5) or Vector3.zero
+			end
+			Entry.LastPoint, Entry.LastAt = Part.Position, Now
+		end
+	end
+	Self:InventoryReady()
+	if not Self:CanAct(true) then Self:Release(); return end
+	Self:FlushOrders()
+	if Self:Taming() then return end
+	if Self.OpenedFor and not Self.Flags.Crops then Self:RestoreInventory() end
+	if Self:Crops() then return end
+	Self:Utility()
+	if not Self:Attack() then Self:Harvest() end
+	if Now >= (Self.NextPreview or 0) then
+		Self.NextPreview = Now + 0.15
+		Self.AimEntry = nil
+		local Definition = Self:Held()
+		if Self.Flags.Silent and Definition and Definition.ranged then
+			local Candidates = Self:AimCandidates(Root.Position)
+			Self.AimEntry = Candidates[1]
+		end
+	end
+end
+
+local Parts = {}
+for Index = 1, 4 do
+	Parts[Index] = game:HttpGet("https://raw.githubusercontent.com/theneutral0ne/wally-modified/305b055f1e18f140d82a8debe509c99d31423805/wally-modified-parts/part" .. Index .. ".lua")
+end
+local Source = table.concat(Parts, "\n")
+Source = Source:gsub("(\n%s*)(UserInputService%.[%w]+:Connect%b())", "%1table.insert(Library.InternalConnections, %2)")
+Source = Source:gsub("Library%.GlobalToggleConnection = UserInputService%.InputBegan:Connect%(function%(Key, Gpe%)", "Library.NativeToggleInput = function(Key, Gpe)", 1)
+Source = Source:gsub("end%);%s*table%.insert%(Library%.InternalConnections, Library%.GlobalToggleConnection%);", "end;\nLibrary.GlobalToggleConnection = UserInputService.InputBegan:Connect(Library.NativeToggleInput);\ntable.insert(Library.InternalConnections, Library.GlobalToggleConnection);", 1)
+Source = Source:gsub("if Key.KeyCode == Enum.KeyCode.RightControl then", "if Key.KeyCode == Enum.KeyCode.RightControl or Key.KeyCode == Enum.KeyCode.RightShift then", 1)
+Source = Source:gsub("if %(not Gpe%) then", "if not Gpe and not UserInputService:GetFocusedTextBox() then", 1)
+local Chunk, Failure = loadstring(Source, "PrimalWally")
+assert(Chunk, Failure)
+Suite.Library = Chunk()
+local Library = Suite.Library
+local Window = Library:CreateWindow("Primal Evolved", {itemspacing = 2, persistwindow = false, usehiddengui = true, togglestyle = "checkmark"})
+Library.RootGui.Name = "PrimalEvolvedSuite"
+Library.RootGui.ResetOnSpawn = false
+Library.RootGui.DisplayOrder = 1000000
+Library.RootGui.ScreenInsets = Enum.ScreenInsets.CoreUISafeInsets
+local Combat = Window:Tab("Combat")
+local Esp = Window:Tab("ESP")
+local Tames = Window:Tab("Tames")
+local Utility = Window:Tab("Utility")
+local Tabs = {Combat = Combat, ESP = Esp, Tames = Tames, Utility = Utility}
+local Sliders = {}
+for _, Row in {
+	{"Silent", "Silent aim", "Combat"}, {"MeleePlayers", "Player melee aura", "Combat"}, {"MeleeDinos", "Dinosaur melee aura", "Combat"}, {"Harvest", "Harvest aura", "Combat"},
+	{"Players", "Player ESP", "ESP"}, {"Wild", "Wild dinosaur ESP", "ESP"}, {"Tames", "Tamed dinosaur ESP", "ESP"}, {"Resources", "Resource ESP", "ESP"}, {"Loot", "Bags, corpses and containers ESP", "ESP"},
+	{"AutoTame", "Knockout taming helper", "Tames"}, {"AutoKnockout", "Automatically fire tranquilizers", "Tames"}, {"FeedTame", "Feed selected injured tame", "Tames"}, {"AutoMount", "Auto mount", "Tames"}, {"MountAttack", "Mounted attack assistance", "Tames"}, {"Reminders", "Breeding and imprint reminders", "Tames"},
+	{"Pickup", "Nearby dropped-bag pickup", "Utility"}, {"Crops", "Tend nearby owned crop plot", "Utility"}, {"Sprint", "Automatic native sprint", "Utility"}, {"Jump", "Jump over small obstacles", "Utility"}, {"NoShake", "Disable camera shake", "Utility"}, {"Equipment", "Equipment monitor", "Utility"}
+} do
+	local Key, Label, Tab = table.unpack(Row)
+	Suite.Flags[Key] = false
+	Suite.Controls[Key] = Tabs[Tab]:Toggle(Label, {location = Suite.Flags, flag = Key, default = false}, function(Value)
+		if not Value and (Key == "AutoTame" or Key == "AutoKnockout" or Key == "Crops") then Suite:RestoreInventory(); Suite.TameAim = nil end
+		if not Value and Key == "Sprint" then Suite:Input("Sprint", false) end
+		if not Value and Key == "Silent" then Suite.Shot = nil; Suite.AimEntry = nil end
+	end)
+end
+for _, Row in {
+	{"Fov", "Aim circle radius", 30, 600, "Combat"}, {"HeadChance", "Head targeting chance %", 0, 100, "Combat"}, {"HitChance", "Silent aim chance %", 0, 100, "Combat"}, {"AimRange", "Maximum aim range", 25, 2000, "Combat"},
+	{"PlayersRange", "Player ESP distance", 50, 5000, "ESP"}, {"DinosRange", "Dinosaur ESP distance", 50, 5000, "ESP"}, {"ResourcesRange", "Resource ESP distance", 25, 2000, "ESP"}, {"LootRange", "Loot ESP distance", 25, 3000, "ESP"},
+	{"TameRange", "Taming target range", 10, 500, "Tames"}, {"TameLevel", "Minimum wild tame level", 1, 500, "Tames"}
+} do
+	local Key, Label, Minimum, Maximum, Tab = table.unpack(Row)
+	local Control = Tabs[Tab]:Slider(Label, {location = Suite.Settings, flag = Key, default = Suite.Settings[Key], min = Minimum, max = Maximum, precise = true, decimals = 0, step = 1}, function() Suite.SaveAt = os.clock() + 0.75 end)
+	Suite.Controls[Key] = Control
+	table.insert(Sliders, {Control = Control, Minimum = Minimum, Maximum = Maximum})
+end
+for _, Row in {{"IgnoreTribe", "Ignore tribe and allies"}, {"AimPlayers", "Aim at players"}, {"AimWild", "Aim at wild dinosaurs"}, {"AimTames", "Aim at enemy tames"}} do
+	local Key, Label = table.unpack(Row)
+	Suite.Controls[Key] = Combat:Toggle(Label, {location = Suite.Settings, flag = Key, default = Suite.Settings[Key]}, function() Suite.SaveAt = os.clock() + 0.75 end)
+end
+Suite.Controls.Materials = Combat:MultiSelectList("Materials (empty means all)", {flag = "Materials", list = {"Tree", "Rock", "FlintRock", "Bush", "RiverRock", "MetalRock", "RichMetalRock", "SmallStone", "OilRock", "CrystalRock", "ObsidianRock", "PearlBed", "RareFlower", "RareMushroom", "FiberPlant", "SapBurl", "BeeHive", "BlackPearlClam", "MangroveTree", "BurntTree"}, default = Suite.ResourceTypes, sort = false, maxVisibleRows = 4}, function(Value)
+	Suite.ResourceTypes = table.clone(Value)
+	Suite.SaveAt = os.clock() + 0.75
+end)
+Suite.Controls.TameSpecies = Tames:Dropdown("Wild species", {flag = "WildSpecies", list = {"Any knockout species"}}, function(Value) Suite.Settings.TameSpecies = Value; Suite.TameTarget = nil; Suite:RestoreInventory(); Suite.SaveAt = os.clock() + 0.75 end)
+Suite.Controls.TameChoice = Tames:Dropdown("Owned tame", {flag = "OwnedTame", list = {"Select a loaded tame"}}, function(Value) Suite.SelectedTame = Suite.TameIds and Suite.TameIds[Value]; Suite.LastTameLabel = Value; table.clear(Suite.Orders) end)
+Tames:Section("Native nearby gathering")
+Suite.OrderState = {}
+Suite.Controls.NativeFarm = Tames:Toggle("Native tame auto-gather", {location = Suite.OrderState, flag = "Auto", default = false}, function(Value) if not Suite.RefreshingOrders then Suite:TameAction("autoFarm", Value) end end)
+Suite.Controls.NativeFarm:SetVisible(false)
+for _, Resource in {"Metal", "Stone", "Flint", "Obsidian", "Crystal", "Wood", "Thatch", "Fiber", "Berries"} do
+	Suite.Controls["Gather" .. Resource] = Tames:Toggle("Gather " .. Resource, {location = Suite.OrderState, flag = Resource, default = false}, function(Value)
+		if Suite.RefreshingOrders then return end
+		local Entry = Suite.SelectedTame and Suite.Creatures[Suite.SelectedTame]
+		if Entry then
+			local Pending = Suite.Orders[tostring(Entry.Model:GetAttribute("TameId")) .. ":harvestFilter"]
+			local Mask = Pending and Pending.Value or Entry.Model:GetAttribute("HarvestFilter") or 0
+			Suite:TameAction("harvestFilter", bit32.band(Suite.Native.Filter.with(Mask, Resource, Value), Suite.Native.Filter.SWITCHES))
+		end
+	end)
+	Suite.Controls["Gather" .. Resource]:SetVisible(false)
+end
+Suite.Controls.Seed = Utility:Dropdown("Crop seed", {flag = "CropSeed", list = {"Any compatible seed"}}, function(Value) Suite.Settings.Seed = Value; Suite.SaveAt = os.clock() + 0.75 end)
+Suite.Labels.Status = Combat:Label(Suite.Status, {height = 80, textSize = 11})
+Suite.Labels.Taming = Tames:Label(Suite.TameStatus, {height = 100, textSize = 11})
+Suite.Labels.Equipment = Utility:Label("Equipment monitor off", {height = 70, textSize = 11})
+Utility:Label("Settings save. Automation starts off. Gathering, taming and crop tending operate within native interaction range.", {height = 65, textSize = 11})
+Suite.Controls.Copy = Utility:Button("Copy diagnostics", function()
+	local State = Suite.Native.Ranged and Suite.Native.Ranged.state() or {}
+	local Details = {Held = State.held, AmmoKind = State.ammo, Rounds = State.rounds, Reloading = State.reloading, ReadyIn = State.readyIn, Busy = State.busy, Error = State.lastError, Stats = State.stats}
+	local Message = "Primal Evolved " .. Suite.Version .. "\n" .. Suite.Status .. "\n" .. Suite.CombatStatus .. "\n" .. Suite.TameStatus .. "\nRedirected shots: " .. tostring(Suite.Redirected or 0) .. "\nNative ranged: " .. HttpService:JSONEncode(Details) .. "\nFailures: " .. HttpService:JSONEncode(Suite.Failures)
+	if setclipboard then setclipboard(Message) else print(Message) end
+end)
+Suite.Controls.Unload = Utility:Button("Unload", function() Suite:Destroy() end)
+local Launcher = Library:Create("TextButton", {Name = "Launcher", Parent = Library.RootGui, Text = "PE", Size = UDim2.fromOffset(48, 44), Position = UDim2.new(1, -12, 0, 12), AnchorPoint = Vector2.new(1, 0), BackgroundColor3 = Library.Options.btncolor, TextColor3 = Library.Options.textcolor, Font = Library.Options.font, TextSize = 15})
+table.insert(Suite.Connections, Launcher.Activated:Connect(function() Library.NativeToggleInput({KeyCode = Enum.KeyCode.RightControl}, false) end))
+local Touch, Slider, Drag, Start, Origin
+local function Slide(Input)
+	local Track = Slider.Control.Root:FindFirstChild("Container", true)
+	local Ratio = math.clamp((Input.Position.X - Track.AbsolutePosition.X - 42) / math.max(1, Track.AbsoluteSize.X - 42), 0, 1)
+	Slider.Control:Set(Slider.Minimum + (Slider.Maximum - Slider.Minimum) * Ratio)
+end
+for _, Row in Sliders do
+	table.insert(Suite.Connections, Row.Control.Root.InputBegan:Connect(function(Input)
+		if Input.UserInputType == Enum.UserInputType.Touch then Touch, Slider = Input, Row; Slide(Input) end
+	end))
+end
+table.insert(Suite.Connections, Window.object.InputBegan:Connect(function(Input)
+	if Input.UserInputType == Enum.UserInputType.Touch then Drag, Start, Origin = Input, Input.Position, Window.object.Position end
+end))
+table.insert(Suite.Connections, UserInputService.InputChanged:Connect(function(Input)
+	if Input == Touch then Slide(Input) elseif Input == Drag then local Offset = Input.Position - Start; Window:SetPosition(Origin.X.Offset + Offset.X, Origin.Y.Offset + Offset.Y) end
+end))
+table.insert(Suite.Connections, UserInputService.InputEnded:Connect(function(Input)
+	if Input == Touch then Touch, Slider = nil, nil end
+	if Input == Drag then Drag = nil end
+end))
+table.insert(Suite.Connections, UserInputService.WindowFocusReleased:Connect(function() Touch, Slider, Drag = nil, nil, nil; Suite:Release() end))
+Window:Center()
+Suite.Overlay = Instance.new("ScreenGui")
+Suite.Overlay.Name = "PrimalEvolvedOverlay"
+Suite.Overlay.ResetOnSpawn = false
+Suite.Overlay.IgnoreGuiInset = true
+Suite.Overlay.DisplayOrder = 999999
+Suite.Overlay.Parent = Library.RootGui.Parent
+Suite.Circle = Instance.new("Frame")
+Suite.Circle.BackgroundTransparency = 1
+Suite.Circle.AnchorPoint = Vector2.new(0.5, 0.5)
+Suite.Circle.Visible = false
+Suite.Circle.Parent = Suite.Overlay
+local Round = Instance.new("UICorner")
+Round.CornerRadius = UDim.new(1, 0)
+Round.Parent = Suite.Circle
+local Stroke = Instance.new("UIStroke")
+Stroke.Color = Color3.fromRGB(235, 235, 235)
+Stroke.Transparency = 0.25
+Stroke.Thickness = 1
+Stroke.Parent = Suite.Circle
+
+function Suite.UpdateUi(Self)
+	if Self.SaveAt and os.clock() >= Self.SaveAt then Self:Save() end
+	Self.Labels.Status:Refresh(Self.Status .. "\n" .. Self.CombatStatus .. "\n" .. tostring(Self.InventoryStatus))
+	Self.Labels.Taming:Refresh(Self.TameStatus .. "\n" .. Self.Alert)
+	if not Self.Ready then return end
+	if not Self.UiReady then
+		Self.UiReady = true
+		Self.Controls.Materials:Clear(false)
+		Self.Controls.Materials:SetMany(Self.ResourceTypes, true, false)
+		local Seeds = {"Any compatible seed"}
+		for Key in Self.Native.Balance.Farming.Seeds do table.insert(Seeds, Key) end
+		table.sort(Seeds)
+		Self.Controls.Seed:Refresh(Seeds)
+		Self.Settings.Seed = table.find(Seeds, Self.Settings.Seed) and Self.Settings.Seed or "Any compatible seed"
+		Self.Controls.Seed:Set(Self.Settings.Seed, false)
+	end
+	local Definition, Row = Self:Held()
+	if Self.Flags.Equipment and Definition and Row then
+		local Text = Definition.name .. (Row.d and string.format(" · %.0f%% condition", Row.d * 100) or "")
+		if Definition.ranged then
+			local State = Self.Native.Ranged.state()
+			Text ..= "\nAmmo " .. tostring(State.rounds or Row.m or 0) .. "/" .. tostring(Definition.ranged.mag or "draw") .. (State.reloading and " · reloading" or "")
+		elseif Definition.tool and Definition.tool.fuelItem then Text ..= "\nGasoline " .. Self:Count(Definition.tool.fuelItem) .. " · loaded cuts " .. tostring(Row.m or 0) end
+		Self.Labels.Equipment:Refresh(Text)
+	else Self.Labels.Equipment:Refresh("Equipment monitor off or empty hands") end
+	local Entry = Self.SelectedTame and Self.Creatures[Self.SelectedTame]
+	local Species = Entry and Entry.Model:GetAttribute("Species")
+	local Supported = Species and Self.Native.Filter.row(Species) ~= nil or false
+	Self.Controls.NativeFarm:SetVisible(Supported)
+	Self.RefreshingOrders = true
+	local OrderKey = Entry and tostring(Entry.Model:GetAttribute("TameId"))
+	local PendingFarm = OrderKey and Self.Orders[OrderKey .. ":autoFarm"]
+	local PendingFilter = OrderKey and Self.Orders[OrderKey .. ":harvestFilter"]
+	if Supported then
+		local Enabled = Self.Native.Filter.autoFarm(Entry.Model:GetAttribute("HarvestFilter"), Species)
+		if PendingFarm then Enabled = PendingFarm.Value end
+		Self.Controls.NativeFarm:Set(Enabled)
+	end
+	local Options = Supported and Self.Native.Filter.toggles(Species) or {}
+	for _, Resource in {"Metal", "Stone", "Flint", "Obsidian", "Crystal", "Wood", "Thatch", "Fiber", "Berries"} do
+		local Control = Self.Controls["Gather" .. Resource]
+		Control:SetVisible(table.find(Options, Resource) ~= nil)
+		if table.find(Options, Resource) then Control:Set(Self.Native.Filter.isOn(PendingFilter and PendingFilter.Value or Entry.Model:GetAttribute("HarvestFilter"), Resource)) end
+	end
+	Self.RefreshingOrders = false
+	if os.clock() >= (Self.NextCatalog or 0) then
+		Self.NextCatalog = os.clock() + 2
+		local TameLabels, WildLabels, TameIds, WildSet = {"Select a loaded tame"}, {"Any knockout species"}, {}, {}
+		for _, Item in Self.Entries do
+			if Item.Kind == "Dinos" and Item.Model.Parent then
+				local Model = Item.Model
+				if Self.Native.Tribes.isMine(Model:GetAttribute("Owner")) then
+					local Name = Model:GetAttribute("TameName")
+					local Label = (type(Name) == "string" and Name ~= "" and Name or Model.Name) .. " · Lv " .. tostring(Model:GetAttribute("Level") or "?") .. " · " .. Item.Id
+					table.insert(TameLabels, Label); TameIds[Label] = Item.Id
+				else
+					local Key = Model:GetAttribute("Species")
+					local Profile = Self.Native.TameMath.species(Key)
+					if Profile and Profile.method == "Knockout" and not WildSet[Key] then table.insert(WildLabels, Key); WildSet[Key] = true end
+				end
+			end
+		end
+		table.sort(TameLabels)
+		if Self.Settings.TameSpecies ~= "Any knockout species" and not WildSet[Self.Settings.TameSpecies] and Self.Native.TameMath.species(Self.Settings.TameSpecies) then table.insert(WildLabels, Self.Settings.TameSpecies); WildSet[Self.Settings.TameSpecies] = true end
+		table.sort(WildLabels)
+		Self.TameIds = TameIds
+		local TameKey, WildKey = table.concat(TameLabels, "|"), table.concat(WildLabels, "|")
+		if Self.TameCatalog ~= TameKey then Self.TameCatalog = TameKey; Self.Controls.TameChoice:Refresh(TameLabels); Self.Controls.TameChoice:Set(TameIds[Self.LastTameLabel] and Self.LastTameLabel or "Select a loaded tame", false) end
+		if Self.WildCatalog ~= WildKey then Self.WildCatalog = WildKey; Self.Controls.TameSpecies:Refresh(WildLabels); Self.Controls.TameSpecies:Set(WildSet[Self.Settings.TameSpecies] and Self.Settings.TameSpecies or "Any knockout species", false) end
+		if Self.Flags.Reminders then
+			Self.Alert = ""
+			for _, Tame in Self.Native.Tames.list() do
+				if Tame.care and Tame.care ~= "" and Tame.care ~= "none" then Self.Alert ..= tostring(Tame.name or Tame.species) .. " needs " .. tostring(Tame.care) .. "\n" end
+				if Tame.female and not Tame.neutered and Tame.mating and (Tame.mateCd or 0) <= 0 then Self.Alert ..= tostring(Tame.name or Tame.species) .. " ready to breed\n" end
+			end
+		else Self.Alert = "" end
+	end
+end
+
+table.insert(Suite.Connections, Player.CharacterRemoving:Connect(function() Suite:RestoreInventory(); Suite.TameTarget = nil; Suite.TameAim = nil; Suite.Shot = nil end))
+table.insert(Suite.Connections, Player.OnTeleport:Connect(function(State) if State == Enum.TeleportState.Started then Suite:Save(); Suite:RestoreInventory() end end))
+local NextRender, NextUi = 0, 0
+table.insert(Suite.Connections, RunService.RenderStepped:Connect(function()
+	if Suite.Dead or not Suite.Ready or os.clock() < NextRender then return end
+	NextRender = os.clock() + 1 / 30
+	local Success, Failure = pcall(Suite.Render, Suite)
+	if not Success then Suite.Failures.Render = tostring(Failure) end
+end))
+table.insert(Suite.Connections, RunService.Heartbeat:Connect(function()
+	if Suite.Dead or os.clock() < NextUi then return end
+	NextUi = os.clock() + 0.25
+	local Success, Failure = pcall(Suite.UpdateUi, Suite)
+	if not Success then Suite.Failures.Ui = tostring(Failure) end
+end))
+task.spawn(function()
+	if setthreadidentity then setthreadidentity(2) end
+	local Success, Failure = pcall(function()
+		local BadWave = ReplicatedStorage:WaitForChild("BadWave", 30)
+		assert(BadWave, "BadWave modules have not loaded")
+		local Shared = BadWave:WaitForChild("Shared", 30)
+		local Client = BadWave:WaitForChild("Client", 30)
+		assert(Shared and Client, "Shared/client modules have not loaded")
+		for Key, Name in {Net = "Net", Balance = "Config/Balance", Items = "ItemDefs", Harvest = "HarvestMath", Projectile = "ProjectileMath", RangedDefs = "RangedDefs", WeaponMath = "WeaponMath", RegionRock = "RegionRock", Relations = "EnemyTameRules", TameMath = "TameMath", RideDefs = "RideDefs", Filter = "HarvestFilter", Farm = "FarmMath", Creatures = "CreatureDefs", Headshots = "HeadshotRules", Chainsaw = "ChainsawMath", ArrowStick = "ArrowStick", Feed = "TameFeedRules", PickRules = "PickRules"} do
+			if Suite.Dead then return end
+			local Module = Shared
+			for Segment in Name:gmatch("[^/]+") do Module = Module:WaitForChild(Segment, 30); assert(Module, "Missing native module " .. Name) end
+			Suite.Native[Key] = require(Module)
+		end
+		for Key, Name in {Inventory = "InventoryUI", Health = "CreatureHealth", View = "CreatureView", Tames = "TameStore", Tribes = "TribeStore", Understory = "Understory", Input = "InputMap", Ranged = "RangedController", ProjectileView = "ProjectileView", Camera = "CameraController"} do
+			if Suite.Dead then return end
+			local Module = Client:WaitForChild(Name, 30)
+			assert(Module, "Missing native client module " .. Name)
+			Suite.Native[Key] = require(Module)
+		end
+		if Suite.Dead then return end
+		local Selected = {}
+		for Key, Value in Suite.ResourceTypes do if Value == true and table.find(Suite.Native.Harvest.NODE_TYPES, Key) then Selected[Key] = true end end
+		Suite.ResourceTypes = Selected
+		Suite:InstallCombat()
+		table.insert(Suite.Connections, workspace.DescendantAdded:Connect(function(Object)
+			if Object:IsA("Model") or Object:IsA("BasePart") and (Object:GetAttribute("NodeId") or Object:GetAttribute("ContainerId") or Object:GetAttribute("DecorTree") or Object:GetAttribute("DecorRock")) then Suite:Track(Object); if not Suite.Entries[Object] then Suite.PendingModels[Object] = os.clock() end end
+		end))
+		table.insert(Suite.Connections, workspace.DescendantRemoving:Connect(function(Object)
+			local Entry = Suite.Entries[Object]
+			if Entry then Suite:RemoveVisual(Entry); Suite.Entries[Object] = nil; if Suite.Creatures[Entry.Id] == Entry then Suite.Creatures[Entry.Id] = nil end end
+			Suite.PendingModels[Object] = nil
+		end))
+		for Index, Object in workspace:GetDescendants() do
+			if Suite.Dead then return end
+			Suite:Track(Object)
+			if Index % 600 == 0 then task.wait() end
+		end
+		Suite.Ready = true
+		Suite.Status = "Native systems ready"
+	end)
+	if not Success and not Suite.Dead then
+		Suite.Status = "Initialization: " .. tostring(Failure)
+		Suite.Failures.Initialize = tostring(Failure)
+	end
+end)
+task.spawn(function()
+	if setthreadidentity then setthreadidentity(2) end
+	while not Suite.Dead do
+		local Success, Failure = pcall(Suite.Step, Suite)
+		if not Success then Suite.Failures.Worker = tostring(Failure); Suite.Status = "Automation paused: " .. tostring(Failure); Suite:Release() end
+		task.wait(0.15)
+	end
+end)

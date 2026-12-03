@@ -6,6 +6,10 @@ local Games = {
 	[2174306620] = {
 		Path = "games/beyond-nen.lua",
 		Places = {[78073853031462] = true}
+	},
+	[10775092853] = {
+		Path = "games/primal-evolved.lua",
+		Places = {[90507337675099] = true}
 	}
 }
 
