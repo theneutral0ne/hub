@@ -59,12 +59,12 @@ local State = {
 	SwitchAt = 0,
 	FireAt = 0,
 	ActiveTool = nil,
-	Slider = nil,
-	Drag = nil,
+	UiInteracting = false,
+	TouchSlider = nil,
+	TouchDrag = nil,
 	Focused = true,
 	UiUntil = 0,
 	ReleaseAt = 0,
-	PlayerPage = 1,
 	RenderName = "NeutralUniversalAim_" .. LocalPlayer.UserId,
 }
 
@@ -75,21 +75,8 @@ local Randomizer = Random.new()
 local Window
 local Gui
 local OpenButton
-local PlayerPanel
 local Controls = {}
-local RefreshPlayers
 local ValidateTarget
-local PageLabel
-local Palette = {
-	Control = Color3.fromRGB(35, 40, 60),
-	Text = Color3.fromRGB(239, 244, 255),
-	Blue = Color3.fromRGB(80, 160, 255),
-	Cyan = Color3.fromRGB(54, 211, 219),
-	Green = Color3.fromRGB(79, 213, 146),
-	Purple = Color3.fromRGB(175, 126, 255),
-	Amber = Color3.fromRGB(255, 192, 83),
-	Red = Color3.fromRGB(246, 110, 132),
-}
 
 local function ClearTarget()
 	State.Target = nil
@@ -128,9 +115,6 @@ function State.Unload()
 	for _, Connection in State.Connections do
 		Connection:Disconnect()
 	end
-	if State.CameraConnection then
-		State.CameraConnection:Disconnect()
-	end
 	for _, Record in State.Records do
 		for _, Connection in Record.Connections do
 			Connection:Disconnect()
@@ -147,7 +131,9 @@ function State.Unload()
 			Object:Remove()
 		end)
 	end
-	if Gui then
+	if State.Library then
+		State.Library:Destroy()
+	elseif Gui then
 		Gui:Destroy()
 	end
 	State.Target = nil
@@ -160,7 +146,7 @@ end
 Slot.Current = State
 
 local function IsEligible(Record)
-	if not Record or Record.Player == LocalPlayer or Record.Whitelist or Record.Player.Parent ~= Players then
+	if not Record or Record.Player == LocalPlayer or Record.Player.Parent ~= Players then
 		return false
 	end
 	local Character = Record.Character
@@ -224,9 +210,6 @@ end
 local function IsBetter(Candidate, Current, Margin)
 	if not Current then
 		return true
-	end
-	if Candidate.Record.Priority ~= Current.Record.Priority then
-		return Candidate.Record.Priority
 	end
 	if Config.HeadPriority and Candidate.Head ~= Current.Head then
 		return Candidate.Head
@@ -324,9 +307,6 @@ local function Search()
 		end
 	end
 	table.sort(Candidates, function(A, B)
-		if A.Record.Priority ~= B.Record.Priority then
-			return A.Record.Priority
-		end
 		if Config.HeadPriority and A.Head ~= B.Head then
 			return A.Head
 		end
@@ -352,9 +332,8 @@ local function Search()
 		end
 	end
 	if Best and Current and Best.Part ~= Current.Part then
-		local HigherPriority = Best.Record.Priority and not Current.Record.Priority
-		local PreferredHead = Best.Record.Priority == Current.Record.Priority and Config.HeadPriority and Best.Head and not Current.Head
-		if not HigherPriority and not PreferredHead and (Now - State.SwitchAt < 0.15 or not IsBetter(Best, Current, 10)) then
+		local PreferredHead = Config.HeadPriority and Best.Head and not Current.Head
+		if not PreferredHead and (Now - State.SwitchAt < 0.15 or not IsBetter(Best, Current, 10)) then
 			Best = Current
 		end
 	end
@@ -436,163 +415,11 @@ local function WatchCharacter(Record, Character)
 	end)
 	Refresh()
 end
-
-local function Create(Class, Properties, Parent)
-	local Object = Instance.new(Class)
-	for Key, Value in Properties do
-		Object[Key] = Value
-	end
-	Object.Parent = Parent
-	return Object
-end
-
-local function Button(Text, Parent, Accent)
-	Accent = Accent or Palette.Blue
-	local Object = Create("TextButton", {
-		Size = UDim2.new(1, 0, 0.145, 0),
-		BackgroundColor3 = Accent:Lerp(Palette.Control, 0.82),
-		BorderSizePixel = 0,
-		TextColor3 = Palette.Text,
-		Font = Enum.Font.GothamMedium,
-		TextSize = 12,
-		Text = Text,
-		AutoButtonColor = true,
-	}, Parent)
-	Create("UICorner", {CornerRadius = UDim.new(0, 6)}, Object)
-	Create("UIStroke", {Color = Accent, Transparency = 0.6, Thickness = 1}, Object)
-	Create("Frame", {
-		Size = UDim2.new(0, 3, 0.6, 0),
-		Position = UDim2.new(0, 0, 0.2, 0),
-		BackgroundColor3 = Accent,
-		BorderSizePixel = 0,
-	}, Object)
-	Object.InputBegan:Connect(function(Input)
-		if Input.UserInputType == Enum.UserInputType.MouseButton1 or Input.UserInputType == Enum.UserInputType.Touch then
-			State.UiUntil = os.clock() + 0.15
-		end
-	end)
-	return Object
-end
-
-local function AddToggle(Text, Key, Parent, Accent)
-	local Object = Button("", Parent, Accent)
-	Object.Name = Key
-	local function Refresh()
-		Object.Text = Text .. ": " .. (Config[Key] and "ON" or "OFF")
-		Object.BackgroundColor3 = Accent:Lerp(Palette.Control, Config[Key] and 0.48 or 0.9)
-	end
-	Object.Activated:Connect(function()
-		Config[Key] = not Config[Key]
-		State.Dirty = true
-		if Key == "Enabled" then
-			ClearTarget()
-			ReleaseTool()
-		end
-		if State.Target then
-			ValidateTarget(UserInputService:GetMouseLocation())
-		end
-		Refresh()
-	end)
-	Refresh()
-	Controls[Key] = Refresh
-end
-
-local function AddSlider(Text, Key, Minimum, Maximum, Step, Format, Parent, Accent)
-	local Row = Create("Frame", {
-		Name = Key .. "Slider",
-		Size = UDim2.new(1, 0, 0.23, 0),
-		BackgroundTransparency = 1,
-	}, Parent)
-	local Label = Create("TextLabel", {
-		Name = "Value",
-		Size = UDim2.new(1, 0, 0.43, 0),
-		BackgroundTransparency = 1,
-		Font = Enum.Font.GothamMedium,
-		TextSize = 12,
-		TextColor3 = Palette.Text,
-		TextXAlignment = Enum.TextXAlignment.Left,
-		TextTruncate = Enum.TextTruncate.AtEnd,
-	}, Row)
-	local Bar = Create("TextButton", {
-		Name = "Input",
-		Size = UDim2.new(1, 0, 0.5, 0),
-		Position = UDim2.fromScale(0, 0.48),
-		BackgroundTransparency = 1,
-		Text = "",
-		AutoButtonColor = false,
-	}, Row)
-	local Track = Create("Frame", {
-		Size = UDim2.new(1, -12, 0, 6),
-		Position = UDim2.new(0, 6, 0.5, -3),
-		BorderSizePixel = 0,
-		BackgroundColor3 = Accent:Lerp(Palette.Control, 0.83),
-	}, Bar)
-	local Fill = Create("Frame", {
-		Size = UDim2.fromScale(0, 1),
-		BorderSizePixel = 0,
-		BackgroundColor3 = Accent,
-	}, Track)
-	local Knob = Create("Frame", {
-		Size = UDim2.fromOffset(12, 12),
-		AnchorPoint = Vector2.new(0.5, 0.5),
-		Position = UDim2.fromScale(0, 0.5),
-		BorderSizePixel = 0,
-		BackgroundColor3 = Palette.Text,
-	}, Track)
-	Create("UICorner", {CornerRadius = UDim.new(1, 0)}, Knob)
-	local function Set(Position)
-		if Track.AbsoluteSize.X <= 0 then
-			return
-		end
-		local Ratio = math.clamp((Position.X - Track.AbsolutePosition.X) / Track.AbsoluteSize.X, 0, 1)
-		Config[Key] = math.clamp(math.floor((Minimum + (Maximum - Minimum) * Ratio) / Step + 0.5) * Step, Minimum, Maximum)
-		Controls[Key]()
-		State.Dirty = true
-		if State.Target then
-			ValidateTarget(UserInputService:GetMouseLocation())
-		end
-	end
-	Controls[Key] = function()
-		local Ratio = (Config[Key] - Minimum) / (Maximum - Minimum)
-		Label.Text = Text .. ": " .. string.format(Format, Config[Key])
-		Fill.Size = UDim2.fromScale(Ratio, 1)
-		Knob.Position = UDim2.fromScale(Ratio, 0.5)
-	end
-	Bar.InputBegan:Connect(function(Input)
-		if Input.UserInputType == Enum.UserInputType.MouseButton1 or Input.UserInputType == Enum.UserInputType.Touch then
-			State.Slider = {Input = Input, Set = Set}
-			Set(Input.Position)
-		end
-	end)
-	Controls[Key]()
-end
-
-RefreshPlayers = function()
-	local Rows = {}
-	for _, Record in State.Records do
-		if Record.Row then
-			Rows[#Rows + 1] = Record
-		end
-	end
-	table.sort(Rows, function(A, B)
-		return A.Player.Name:lower() < B.Player.Name:lower()
-	end)
-	local Pages = math.max(math.ceil(#Rows / 5), 1)
-	State.PlayerPage = math.clamp(State.PlayerPage, 1, Pages)
-	for Index, Record in Rows do
-		Record.Row.LayoutOrder = Index
-		Record.Row.Visible = math.ceil(Index / 5) == State.PlayerPage
-	end
-	if PageLabel then
-		PageLabel.Text = "Players " .. #Rows .. "  |  " .. State.PlayerPage .. " / " .. Pages
-	end
-end
-
 local function AddPlayer(Player)
 	if State.Records[Player] then
 		return
 	end
-	local Record = {Player = Player, Connections = {}, CharacterConnections = {}, Parts = {}, Priority = false, Whitelist = false}
+	local Record = {Player = Player, Connections = {}, CharacterConnections = {}, Parts = {}}
 	State.Records[Player] = Record
 	Record.Connections[#Record.Connections + 1] = Player.CharacterAdded:Connect(function(Character)
 		WatchCharacter(Record, Character)
@@ -606,260 +433,190 @@ local function AddPlayer(Player)
 		end)
 	end
 	WatchCharacter(Record, Player.Character)
-	if Player ~= LocalPlayer then
-		local Row = Create("Frame", {
-			Name = Player.Name,
-			Size = UDim2.new(1, 0, 0.2, -4),
-			BackgroundColor3 = Palette.Control,
-			BackgroundTransparency = 0.25,
-			BorderSizePixel = 0,
-		}, PlayerPanel)
-		Create("UICorner", {CornerRadius = UDim.new(0, 6)}, Row)
-		local Name = Create("TextLabel", {
-			Size = UDim2.new(0.48, -12, 1, 0),
-			Position = UDim2.fromOffset(10, 0),
-			BackgroundTransparency = 1,
-			TextXAlignment = Enum.TextXAlignment.Left,
-			Font = Enum.Font.GothamMedium,
-			TextSize = 12,
-			TextTruncate = Enum.TextTruncate.AtEnd,
-			TextColor3 = Palette.Text,
-		}, Row)
-		local Priority = Button("", Row, Palette.Green)
-		Priority.Size = UDim2.new(0.24, -4, 0.8, 0)
-		Priority.Position = UDim2.fromScale(0.5, 0.1)
-		local Whitelist = Button("", Row, Palette.Red)
-		Whitelist.Size = Priority.Size
-		Whitelist.Position = UDim2.fromScale(0.75, 0.1)
-		Record.Row = Row
-		Record.Refresh = function()
-			Name.Text = Player.DisplayName .. "  @" .. Player.Name
-			Priority.Text = Record.Priority and "Priority: ON" or "Priority: OFF"
-			Whitelist.Text = Record.Whitelist and "Ignore: ON" or "Ignore: OFF"
-			Priority.BackgroundColor3 = Palette.Green:Lerp(Palette.Control, Record.Priority and 0.45 or 0.87)
-			Whitelist.BackgroundColor3 = Palette.Red:Lerp(Palette.Control, Record.Whitelist and 0.45 or 0.87)
-		end
-		Priority.Activated:Connect(function()
-			Record.Priority = not Record.Priority
-			State.Dirty = true
-			Record.Refresh()
-		end)
-		Whitelist.Activated:Connect(function()
-			Record.Whitelist = not Record.Whitelist
-			if Record.Whitelist and State.Target and State.Target.Record == Record then
-				ClearTarget()
-			end
-			State.Dirty = true
-			Record.Refresh()
-		end)
-		Record.Connections[#Record.Connections + 1] = Player:GetPropertyChangedSignal("DisplayName"):Connect(Record.Refresh)
-		Record.Refresh()
+end
+
+local function IsOverUi(MousePosition)
+	if not Gui or not Gui.Parent then
+		return false
 	end
-	RefreshPlayers()
+	local Point = MousePosition - GuiService:GetGuiInset()
+	local Objects = {OpenButton}
+	if State.Library.Toggled then
+		Objects[#Objects + 1] = Window.object
+		for _, Control in {Controls.Method, Controls.Activation} do
+			local Popup = Control.Root:FindFirstChild("DropContainer", true)
+			if Popup then
+				Objects[#Objects + 1] = Popup
+			end
+		end
+	end
+	for _, Object in Objects do
+		local Ancestor = Object
+		local Visible = true
+		while Ancestor and Ancestor ~= Gui do
+			if Ancestor:IsA("GuiObject") and not Ancestor.Visible then
+				Visible = false
+				break
+			end
+			Ancestor = Ancestor.Parent
+		end
+		if Visible and Point.X >= Object.AbsolutePosition.X and Point.X <= Object.AbsolutePosition.X + Object.AbsoluteSize.X and Point.Y >= Object.AbsolutePosition.Y and Point.Y <= Object.AbsolutePosition.Y + Object.AbsoluteSize.Y then
+			return true
+		end
+	end
+	return false
 end
 
 local Success, Failure = xpcall(function()
-	Gui = Create("ScreenGui", {Name = "UniversalAim", ResetOnSpawn = false, IgnoreGuiInset = true, DisplayOrder = 10000, ZIndexBehavior = Enum.ZIndexBehavior.Sibling}, nil)
-	local Parent = gethui and gethui() or game:GetService("CoreGui")
-	local Parented = pcall(function()
-		Gui.Parent = Parent
-	end)
-	if not Parented then
-		Gui.Parent = LocalPlayer:WaitForChild("PlayerGui")
+	local Source = Slot.WallySource
+	if type(Source) ~= "string" then
+		local Parts = {}
+		for Index = 1, 4 do
+			Parts[Index] = game:HttpGet("https://raw.githubusercontent.com/theneutral0ne/wally-modified/305b055f1e18f140d82a8debe509c99d31423805/wally-modified-parts/part" .. Index .. ".lua")
+			if not State.Running then
+				return
+			end
+		end
+		Source = table.concat(Parts, "\n")
+		local Count
+		Source, Count = Source:gsub("(\n%s*)(UserInputService%.[%w]+:Connect%b())", "%1table.insert(Library.InternalConnections, %2)")
+		assert(Count == 4, "Wally input cleanup points changed")
+		Source, Count = Source:gsub("(Input = UserInputService.InputBegan:Connect%b())", "%1\n                table.insert(Library.InternalConnections, Input);")
+		assert(Count == 1, "Wally dropdown cleanup point changed")
+		Source, Count = Source:gsub("Library%.GlobalToggleConnection = UserInputService%.InputBegan:Connect%(function%(Key, Gpe%)", "Library.NativeToggleInput = function(Key, Gpe)", 1)
+		assert(Count == 1, "Wally UI shortcut handler changed")
+		Source, Count = Source:gsub("end%);%s*table%.insert%(Library%.InternalConnections, Library%.GlobalToggleConnection%);", "end;\nLibrary.GlobalToggleConnection = UserInputService.InputBegan:Connect(Library.NativeToggleInput);\ntable.insert(Library.InternalConnections, Library.GlobalToggleConnection);", 1)
+		assert(Count == 1, "Wally UI shortcut connection changed")
+		Source, Count = Source:gsub("if Key.KeyCode == Enum.KeyCode.RightControl then", "if Key.KeyCode == Enum.KeyCode.RightControl or Key.KeyCode == Enum.KeyCode.RightShift then", 1)
+		assert(Count == 1, "Wally shortcut key binding changed")
+		Source, Count = Source:gsub("if %(not Gpe%) then", "if not Gpe and not UserInputService:GetFocusedTextBox() then", 1)
+		assert(Count == 1, "Wally shortcut input guard changed")
 	end
-	Window = Create("Frame", {
-		Name = "Window",
-		Size = UDim2.fromOffset(620, 400),
-		Position = UDim2.fromOffset(24, 70),
-		BackgroundColor3 = Color3.new(1, 1, 1),
-		BorderSizePixel = 0,
-		Active = true,
-	}, Gui)
-	Create("UICorner", {CornerRadius = UDim.new(0, 10)}, Window)
-	Create("UIGradient", {
-		Rotation = 25,
-		Color = ColorSequence.new(Color3.fromRGB(32, 35, 57), Color3.fromRGB(16, 22, 36)),
-	}, Window)
-	Create("UIStroke", {Color = Palette.Purple, Transparency = 0.35, Thickness = 1}, Window)
-	local Header = Create("TextLabel", {
-		Name = "Header",
-		Size = UDim2.new(1, -58, 0, 44),
-		Position = UDim2.fromOffset(16, 0),
-		BackgroundTransparency = 1,
-		Text = "NEUTRAL  /  UNIVERSAL AIM",
-		TextColor3 = Palette.Text,
-		Font = Enum.Font.GothamBold,
-		TextSize = 14,
-		TextXAlignment = Enum.TextXAlignment.Left,
-		Active = true,
-	}, Window)
-	local Minimize = Button("−", Window, Palette.Red)
-	Minimize.Name = "Minimize"
-	Minimize.Size = UDim2.fromOffset(30, 28)
-	Minimize.Position = UDim2.new(1, -42, 0, 8)
-	OpenButton = Button("Aim", Gui, Palette.Purple)
-	OpenButton.Name = "Open"
-	OpenButton.Size = UDim2.fromOffset(56, 32)
-	OpenButton.Position = UDim2.new(1, -68, 0, 70)
-	OpenButton.Visible = false
-	local Pages = {}
-	local Tabs = {}
-	for Index, Entry in {{"Aim", Palette.Cyan}, {"Visuals", Palette.Purple}, {"Players", Palette.Amber}} do
-		local Name, Accent = Entry[1], Entry[2]
-		local Tab = Button(Name, Window, Accent)
-		Tab.Name = Name .. "Tab"
-		Tab.Size = UDim2.new(1 / 3, -24, 0, 30)
-		Tab.Position = UDim2.new((Index - 1) / 3, 14, 0, 46)
-		Tabs[Name] = Tab
-		local Page = Create("Frame", {
-			Name = Name .. "Page",
-			Size = UDim2.new(1, -28, 1, -138),
-			Position = UDim2.fromOffset(14, 88),
-			BackgroundTransparency = 1,
-			Visible = Index == 1,
-		}, Window)
-		Pages[Name] = Page
-		Tab.Activated:Connect(function()
-			for PageName, PageObject in Pages do
-				PageObject.Visible = PageName == Name
-				Tabs[PageName].BackgroundColor3 = PageName == Name and Accent:Lerp(Palette.Control, 0.48) or Palette.Control
+	local Chunk, Failure = loadstring(Source, "NeutralUniversalWally")
+	assert(Chunk, Failure)
+	Slot.WallySource = Source
+	local Library = Chunk()
+	if not State.Running then
+		Library:Destroy()
+		return
+	end
+	State.Library = Library
+	Window = Library:CreateWindow("Universal Aim", {itemspacing = 2, persistwindow = false, usehiddengui = true, togglestyle = "checkmark", underlinecolor = "rainbow"})
+	Gui = Library.RootGui
+	Gui.Name = "UniversalAim"
+	Gui.DisplayOrder = 10000
+	Gui.ResetOnSpawn = false
+	Gui.ScreenInsets = Enum.ScreenInsets.CoreUISafeInsets
+	local Aim = Window:Tab("Aim")
+	local Tuning = Window:Tab("Tuning")
+	local Visuals = Window:Tab("Visuals")
+	local function Changed()
+		State.Dirty = true
+		if not Config.Enabled then
+			ClearTarget()
+			ReleaseTool()
+		else
+			ValidateTarget(UserInputService:GetMouseLocation())
+		end
+	end
+	Aim:Section("Aim")
+	Controls.Enabled = Aim:Toggle("Enabled", {location = Config, flag = "Enabled", default = Config.Enabled}, Changed)
+	Controls.Method = Aim:Dropdown("Method", {location = Config, flag = "Method", list = {"Silent", "Camera", "Both"}}, Changed)
+	Controls.Activation = Aim:Dropdown("Activation", {location = Config, flag = "Activation", list = {"RMB", "E", "Always"}}, Changed)
+	Aim:Section("Targeting")
+	for _, Entry in {{"Head priority", "HeadPriority"}, {"Visibility check", "VisibleCheck"}, {"Sticky target", "Sticky"}} do
+		Controls[Entry[2]] = Aim:Toggle(Entry[1], {location = Config, flag = Entry[2], default = Config[Entry[2]]}, Changed)
+	end
+	Tuning:Section("Ranges and timing")
+	local function SlideTouch(Input)
+		local Slider = State.TouchSlider
+		local Track = Slider.Control.Root:FindFirstChild("Container", true)
+		local Inset = Track.ValueLabel.Size.X.Offset + 2
+		local Ratio = math.clamp((Input.Position.X - Track.AbsolutePosition.X - Inset) / math.max(1, Track.AbsoluteSize.X - Inset), 0, 1)
+		Slider.Control:Set(Slider.Min + (Slider.Max - Slider.Min) * Ratio)
+	end
+	for _, Entry in {{"FOV radius", "Fov", 50, 600, 1, 0}, {"Maximum range", "Distance", 50, 5000, 50, 0}, {"Camera smoothing", "Smoothing", 0.01, 1, 0.01, 2}, {"Redirect chance", "HitChance", 0, 100, 1, 0}} do
+		local Control = Tuning:Slider(Entry[1], {location = Config, flag = Entry[2], min = Entry[3], max = Entry[4], default = Config[Entry[2]], precise = true, step = Entry[5], decimals = Entry[6]}, Changed)
+		Controls[Entry[2]] = Control
+		State.Connections[#State.Connections + 1] = Control.Root.InputBegan:Connect(function(Input)
+			if Input.UserInputType == Enum.UserInputType.Touch then
+				State.TouchSlider = {Input = Input, Control = Control, Min = Entry[3], Max = Entry[4]}
+				State.UiInteracting = true
+				SlideTouch(Input)
 			end
 		end)
 	end
-	Tabs.Aim.BackgroundColor3 = Palette.Cyan:Lerp(Palette.Control, 0.48)
-	local Columns = {}
-	for _, Name in {"Aim", "Visuals"} do
-		Columns[Name] = {}
-		for Index = 1, 2 do
-			local Column = Create("Frame", {
-				Name = Index == 1 and "Left" or "Right",
-				Size = UDim2.new(0.5, -7, 1, 0),
-				Position = UDim2.fromScale((Index - 1) * 0.5, 0) + UDim2.fromOffset(Index == 2 and 7 or 0, 0),
-				BackgroundTransparency = 1,
-			}, Pages[Name])
-			Create("UIListLayout", {Padding = UDim.new(0.026, 0), SortOrder = Enum.SortOrder.LayoutOrder}, Column)
-			Columns[Name][Index] = Column
-		end
+	Controls.AutoFire = Tuning:Toggle("Auto fire", {location = Config, flag = "AutoFire", default = Config.AutoFire}, Changed)
+	Visuals:Section("Targeting")
+	for _, Entry in {{"Team check", "TeamCheck"}, {"Partial-body samples", "Sectioning"}} do
+		Controls[Entry[2]] = Visuals:Toggle(Entry[1], {location = Config, flag = Entry[2], default = Config[Entry[2]]}, Changed)
 	end
-	PlayerPanel = Create("Frame", {
-		Name = "Rows",
-		Size = UDim2.new(1, 0, 1, -34),
-		BackgroundTransparency = 1,
-	}, Pages.Players)
-	Create("UIListLayout", {Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder}, PlayerPanel)
-	PageLabel = Create("TextLabel", {
-		Name = "PageLabel",
-		Size = UDim2.new(1, -100, 0, 26),
-		Position = UDim2.new(0, 50, 1, -26),
-		BackgroundTransparency = 1,
-		Font = Enum.Font.GothamMedium,
-		TextColor3 = Palette.Text,
-		TextSize = 12,
-	}, Pages.Players)
-	for _, Entry in {{"Previous", "‹", -1}, {"Next", "›", 1}} do
-		local Pager = Button(Entry[2], Pages.Players, Palette.Amber)
-		Pager.Name = Entry[1]
-		Pager.Size = UDim2.fromOffset(40, 26)
-		Pager.Position = UDim2.new(Entry[3] == 1 and 1 or 0, Entry[3] == 1 and -40 or 0, 1, -26)
-		Pager.Activated:Connect(function()
-			State.PlayerPage += Entry[3]
-			RefreshPlayers()
-		end)
+	Visuals:Section("Drawings")
+	for _, Entry in {{"FOV circle", "ShowFov"}, {"Target line", "ShowLine"}, {"Target box", "ShowBox"}} do
+		Controls[Entry[2]] = Visuals:Toggle(Entry[1], {location = Config, flag = Entry[2], default = Config[Entry[2]]}, Changed)
 	end
-	State.Status = Create("TextLabel", {
-		Name = "Status",
-		Size = UDim2.new(1, -128, 0, 26),
-		Position = UDim2.new(0, 16, 1, -36),
-		BackgroundTransparency = 1,
-		Text = "Ready · Right Shift / Right Ctrl",
-		TextColor3 = Palette.Cyan,
-		Font = Enum.Font.GothamMedium,
-		TextSize = 12,
-		TextXAlignment = Enum.TextXAlignment.Left,
-		TextTruncate = Enum.TextTruncate.AtEnd,
-	}, Window)
-	local Unload = Button("Unload", Window, Palette.Red)
-	Unload.Name = "Unload"
-	Unload.Size = UDim2.fromOffset(88, 26)
-	Unload.Position = UDim2.new(1, -102, 1, -36)
-	Unload.Activated:Connect(State.Unload)
-	local function ToggleMenu()
-		Window.Visible = not Window.Visible
-		OpenButton.Visible = not Window.Visible
-		State.Slider = nil
-		State.Drag = nil
+	Visuals:Button("Unload", State.Unload)
+	OpenButton = Library:Create("TextButton", {Name = "Launcher", Parent = Gui, Text = "Aim", Size = UDim2.fromOffset(48, 32), Position = UDim2.new(1, -12, 0, 12), AnchorPoint = Vector2.new(1, 0), BackgroundColor3 = Library.Options.btncolor, TextColor3 = Library.Options.textcolor, Font = Library.Options.font, TextSize = Library.Options.fontsize})
+	State.Connections[#State.Connections + 1] = OpenButton.Activated:Connect(function()
 		State.UiUntil = os.clock() + 0.15
-	end
-	Minimize.Activated:Connect(ToggleMenu)
-	OpenButton.Activated:Connect(ToggleMenu)
-	Header.InputBegan:Connect(function(Input)
-		if Input.UserInputType == Enum.UserInputType.MouseButton1 or Input.UserInputType == Enum.UserInputType.Touch then
-			State.Drag = {Input = Input, Start = Input.Position, Origin = Window.Position}
+		Library.NativeToggleInput({KeyCode = Enum.KeyCode.RightControl}, false)
+	end)
+	State.Connections[#State.Connections + 1] = Window.object.InputBegan:Connect(function(Input)
+		if Input.UserInputType == Enum.UserInputType.Touch and not State.TouchSlider then
+			State.TouchDrag = {Input = Input, Start = Input.Position, Origin = Window.object.Position}
 		end
 	end)
-	AddToggle("Enabled", "Enabled", Columns.Aim[1], Palette.Green)
-	local Method = Button("Method: " .. Config.Method, Columns.Aim[1], Palette.Purple)
-	Method.Name = "Method"
-	Method.Activated:Connect(function()
-		Config.Method = Config.Method == "Silent" and "Camera" or Config.Method == "Camera" and "Both" or "Silent"
-		Method.Text = "Method: " .. Config.Method
-	end)
-	local Activation = Button("Activation: " .. Config.Activation, Columns.Aim[1], Palette.Amber)
-	Activation.Name = "Activation"
-	Activation.Activated:Connect(function()
-		Config.Activation = Config.Activation == "RMB" and "E" or Config.Activation == "E" and "Always" or "RMB"
-		Activation.Text = "Activation: " .. Config.Activation
-	end)
-	AddToggle("Head priority", "HeadPriority", Columns.Aim[1], Palette.Red)
-	AddToggle("Visibility", "VisibleCheck", Columns.Aim[1], Palette.Cyan)
-	AddToggle("Sticky target", "Sticky", Columns.Aim[1], Palette.Blue)
-	AddSlider("FOV", "Fov", 50, 600, 1, "%d px", Columns.Aim[2], Palette.Cyan)
-	AddSlider("Range", "Distance", 50, 5000, 50, "%d studs", Columns.Aim[2], Palette.Green)
-	AddSlider("Smoothing", "Smoothing", 0.01, 1, 0.01, "%.2f", Columns.Aim[2], Palette.Purple)
-	AddSlider("Redirect chance", "HitChance", 0, 100, 1, "%d%%", Columns.Aim[2], Palette.Amber)
-	AddToggle("Team check", "TeamCheck", Columns.Visuals[1], Palette.Green)
-	AddToggle("Partial-body samples", "Sectioning", Columns.Visuals[1], Palette.Purple)
-	AddToggle("Auto fire", "AutoFire", Columns.Visuals[1], Palette.Red)
-	AddToggle("FOV circle", "ShowFov", Columns.Visuals[2], Palette.Cyan)
-	AddToggle("Target line", "ShowLine", Columns.Visuals[2], Palette.Amber)
-	AddToggle("Target box", "ShowBox", Columns.Visuals[2], Palette.Blue)
 	State.Connections[#State.Connections + 1] = UserInputService.InputBegan:Connect(function(Input, Processed)
-		if not Processed and not UserInputService:GetFocusedTextBox() and (Input.KeyCode == Enum.KeyCode.RightShift or Input.KeyCode == Enum.KeyCode.RightControl) then
-			ToggleMenu()
+		if Input.UserInputType == Enum.UserInputType.MouseButton1 or Input.UserInputType == Enum.UserInputType.Touch then
+			local Position = Input.UserInputType == Enum.UserInputType.Touch and Vector2.new(Input.Position.X, Input.Position.Y) or UserInputService:GetMouseLocation()
+			if IsOverUi(Position) then
+				State.UiInteracting = true
+				State.UiUntil = os.clock() + 0.15
+				ReleaseTool()
+			end
+		elseif not Processed and not UserInputService:GetFocusedTextBox() and (Input.KeyCode == Enum.KeyCode.RightShift or Input.KeyCode == Enum.KeyCode.RightControl) then
+			State.UiUntil = os.clock() + 0.15
 		end
 	end)
 	State.Connections[#State.Connections + 1] = UserInputService.InputChanged:Connect(function(Input)
-		local Pointer = Input.UserInputType == Enum.UserInputType.MouseMovement
-		if Pointer then
+		if Input.UserInputType == Enum.UserInputType.MouseMovement then
 			State.Mouse = UserInputService:GetMouseLocation()
 			if State.Circle then
 				State.Circle.Position = State.Mouse
 			end
 			ValidateTarget(State.Mouse)
 		end
-		if State.Slider and (Pointer and State.Slider.Input.UserInputType == Enum.UserInputType.MouseButton1 or Input == State.Slider.Input) then
-			State.Slider.Set(Input.Position)
-		elseif State.Drag and (Pointer and State.Drag.Input.UserInputType == Enum.UserInputType.MouseButton1 or Input == State.Drag.Input) then
-			local Delta = Input.Position - State.Drag.Start
-			local Position = State.Drag.Origin
-			local Viewport = State.Camera and State.Camera.ViewportSize or Vector2.new(800, 600)
-			Window.Position = UDim2.fromOffset(math.clamp(Position.X.Offset + Delta.X, 0, math.max(Viewport.X - Window.AbsoluteSize.X, 0)), math.clamp(Position.Y.Scale * Viewport.Y + Position.Y.Offset + Delta.Y, 0, math.max(Viewport.Y - Window.AbsoluteSize.Y, 0)))
+		local Slider = State.TouchSlider
+		if Slider and Input == Slider.Input then
+			SlideTouch(Input)
+		elseif State.TouchDrag and Input == State.TouchDrag.Input then
+			local Offset = Input.Position - State.TouchDrag.Start
+			Window:SetPosition(State.TouchDrag.Origin.X.Offset + Offset.X, State.TouchDrag.Origin.Y.Offset + Offset.Y)
 		end
 	end)
 	State.Connections[#State.Connections + 1] = UserInputService.InputEnded:Connect(function(Input)
-		if Input.UserInputType == Enum.UserInputType.MouseButton1 or State.Slider and Input == State.Slider.Input or State.Drag and Input == State.Drag.Input then
-			State.Slider = nil
-			State.Drag = nil
+		if Input.UserInputType == Enum.UserInputType.MouseButton1 or Input.UserInputType == Enum.UserInputType.Touch then
+			State.UiInteracting = false
+		end
+		if State.TouchSlider and Input == State.TouchSlider.Input then
+			State.TouchSlider = nil
+		end
+		if State.TouchDrag and Input == State.TouchDrag.Input then
+			State.TouchDrag = nil
 		end
 	end)
 	State.Connections[#State.Connections + 1] = UserInputService.WindowFocusReleased:Connect(function()
 		State.Focused = false
 		State.InputAllowed = false
+		State.UiInteracting = false
+		State.TouchSlider = nil
+		State.TouchDrag = nil
 		ReleaseTool()
 	end)
 	State.Connections[#State.Connections + 1] = UserInputService.WindowFocused:Connect(function()
 		State.Focused = true
 	end)
+	Window:SetPosition(20, 0)
 	for _, Player in Players:GetPlayers() do
 		AddPlayer(Player)
 	end
@@ -873,11 +630,7 @@ local Success, Failure = xpcall(function()
 		for _, Connection in Record.Connections do
 			Connection:Disconnect()
 		end
-		if Record.Row then
-			Record.Row:Destroy()
-		end
 		State.Records[Player] = nil
-		RefreshPlayers()
 		State.Dirty = true
 	end)
 	local Circle = Drawing.new("Circle")
@@ -885,7 +638,7 @@ local Success, Failure = xpcall(function()
 	Circle.Thickness = 1
 	Circle.Filled = false
 	Circle.Transparency = 1
-	Circle.Color = Palette.Cyan
+	Circle.Color = Color3.fromRGB(54, 211, 219)
 	State.Drawings[#State.Drawings + 1] = Circle
 	State.Circle = Circle
 	local Line = Drawing.new("Line")
@@ -900,23 +653,13 @@ local Success, Failure = xpcall(function()
 		local Edge = Drawing.new("Line")
 		Edge.Thickness = 1
 		Edge.Transparency = 0.8
-		Edge.Color = Palette.Amber
+		Edge.Color = Color3.fromRGB(255, 192, 83)
 		BoxLines[Index] = Edge
 		State.Drawings[#State.Drawings + 1] = Edge
 	end
 	local Corners = {Vector3.new(-1,-1,-1), Vector3.new(1,-1,-1), Vector3.new(1,1,-1), Vector3.new(-1,1,-1), Vector3.new(-1,-1,1), Vector3.new(1,-1,1), Vector3.new(1,1,1), Vector3.new(-1,1,1)}
 	local Edges = {{1,2},{2,3},{3,4},{4,1},{5,6},{6,7},{7,8},{8,5},{1,5},{2,6},{3,7},{4,8}}
-	local function Resize()
-		if State.Camera then
-			local Viewport = State.Camera.ViewportSize
-			Window.Size = UDim2.fromOffset(math.min(620, math.max(Viewport.X - 24, 280)), math.min(400, math.max(Viewport.Y - 24, 240)))
-			Window.Position = UDim2.fromOffset(math.clamp(Window.Position.X.Offset, 0, math.max(Viewport.X - Window.AbsoluteSize.X, 0)), math.clamp(Window.Position.Y.Scale * Viewport.Y + Window.Position.Y.Offset, 0, math.max(Viewport.Y - Window.AbsoluteSize.Y, 0)))
-		end
-	end
 	local function UpdateCamera()
-		if State.CameraConnection then
-			State.CameraConnection:Disconnect()
-		end
 		State.Camera = workspace.CurrentCamera
 		State.InputAllowed = false
 		ClearTarget()
@@ -926,10 +669,8 @@ local Success, Failure = xpcall(function()
 		end
 		if State.Camera then
 			Ignored[#Ignored + 1] = State.Camera
-			State.CameraConnection = State.Camera:GetPropertyChangedSignal("ViewportSize"):Connect(Resize)
 		end
 		Query.FilterDescendantsInstances = Ignored
-		Resize()
 	end
 	State.Connections[#State.Connections + 1] = workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(UpdateCamera)
 	State.Connections[#State.Connections + 1] = LocalPlayer.CharacterAdded:Connect(UpdateCamera)
@@ -954,8 +695,8 @@ local Success, Failure = xpcall(function()
 		State.Mouse = UserInputService:GetMouseLocation()
 		local LocalRecord = State.Records[LocalPlayer]
 		local Alive = LocalRecord and LocalRecord.Character == LocalPlayer.Character and LocalRecord.Humanoid and LocalRecord.Humanoid.Health > 0
-		local OverUi = Window.Visible and State.Mouse.X >= Window.AbsolutePosition.X and State.Mouse.X <= Window.AbsolutePosition.X + Window.AbsoluteSize.X and State.Mouse.Y >= Window.AbsolutePosition.Y and State.Mouse.Y <= Window.AbsolutePosition.Y + Window.AbsoluteSize.Y
-		State.InputAllowed = Config.Enabled and Camera ~= nil and Alive == true and State.Focused and os.clock() >= State.UiUntil and not GuiService.MenuIsOpen and not UserInputService:GetFocusedTextBox() and not OverUi and not State.Slider and not State.Drag
+		local OverUi = IsOverUi(State.Mouse)
+		State.InputAllowed = Config.Enabled and Camera ~= nil and Alive == true and State.Focused and os.clock() >= State.UiUntil and not GuiService.MenuIsOpen and not UserInputService:GetFocusedTextBox() and not OverUi and not State.UiInteracting and not State.TouchSlider and not State.TouchDrag
 		Circle.Visible = Config.Enabled and Config.ShowFov and Camera ~= nil
 		Circle.Position = State.Mouse
 		Circle.Radius = Config.Fov
@@ -967,10 +708,6 @@ local Success, Failure = xpcall(function()
 			ReleaseTool()
 		end
 		local Target, Point, Distance, Screen = ValidateTarget(State.Mouse)
-		local Status = not Config.Enabled and "Disabled" or Target and "Target: " .. Target.Record.Player.DisplayName or "Ready · Right Shift / Right Ctrl"
-		if State.Status.Text ~= Status then
-			State.Status.Text = Status
-		end
 		if not Camera or not Alive or not Target then
 			ReleaseTool()
 			return
@@ -1028,6 +765,10 @@ end, debug.traceback)
 if not Success then
 	State.Unload()
 	error(Failure, 0)
+end
+
+if not State.Running then
+	return
 end
 
 local function FiniteVector(Value)
