@@ -692,7 +692,6 @@ local Success, Failure = xpcall(function()
 	local Aim = Window:Tab("Aim")
 	local Tuning = Window:Tab("Tuning")
 	local Visuals = Window:Tab("Visuals")
-	local ESP = Window:Tab("ESP")
 	local function Changed()
 		State.Dirty = true
 		if not Config.Enabled then
@@ -730,18 +729,18 @@ local Success, Failure = xpcall(function()
 		end)
 	end
 	Controls.AutoFire = Tuning:Toggle("Auto fire", {location = Config, flag = "AutoFire", default = Config.AutoFire}, Changed)
-	Visuals:Section("Targeting")
+	Tuning:Section("Targeting")
 	for _, Entry in {{"Team check", "TeamCheck"}, {"Partial-body samples", "Sectioning"}} do
-		Controls[Entry[2]] = Visuals:Toggle(Entry[1], {location = Config, flag = Entry[2], default = Config[Entry[2]]}, Changed)
+		Controls[Entry[2]] = Tuning:Toggle(Entry[1], {location = Config, flag = Entry[2], default = Config[Entry[2]]}, Changed)
 	end
 	Visuals:Section("Drawings")
 	for _, Entry in {{"FOV circle", "ShowFov"}, {"Target line", "ShowLine"}, {"Target box", "ShowBox"}} do
 		Controls[Entry[2]] = Visuals:Toggle(Entry[1], {location = Config, flag = Entry[2], default = Config[Entry[2]]}, Changed)
 	end
+	Visuals:Section("Player ESP")
+	Controls.Highlights = Visuals:Toggle("Player highlights", {location = Config, flag = "Highlights", default = Config.Highlights}, Changed)
+	Controls.HealthBars = Visuals:Toggle("Health bars", {location = Config, flag = "HealthBars", default = Config.HealthBars}, Changed)
 	Visuals:Button("Unload", State.Unload)
-	ESP:Section("Player ESP")
-	Controls.Highlights = ESP:Toggle("Player highlights", {location = Config, flag = "Highlights", default = Config.Highlights}, Changed)
-	Controls.HealthBars = ESP:Toggle("Health bars", {location = Config, flag = "HealthBars", default = Config.HealthBars}, Changed)
 	OpenButton = Library:Create("TextButton", {Name = "Launcher", Parent = Gui, Text = "Aim", Size = UDim2.fromOffset(48, 32), Position = UDim2.new(1, -12, 0, 12), AnchorPoint = Vector2.new(1, 0), BackgroundColor3 = Library.Options.btncolor, TextColor3 = Library.Options.textcolor, Font = Library.Options.font, TextSize = Library.Options.fontsize})
 	State.Connections[#State.Connections + 1] = OpenButton.Activated:Connect(function()
 		State.UiUntil = os.clock() + 0.15
