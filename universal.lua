@@ -649,7 +649,7 @@ local function IsOverUi(MousePosition)
 end
 
 local Success, Failure = xpcall(function()
-	local Revision = "13478bf71efbed7c2286ba7e1bb65a24163e2ea3"
+	local Revision = "acf8430083493eb37bc998571e78f759c98e3a22"
 	local Source = Slot.WallyRevision == Revision and Slot.WallySource
 	if type(Source) ~= "string" then
 		local Parts = {}
