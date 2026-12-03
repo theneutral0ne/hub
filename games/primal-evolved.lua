@@ -13,7 +13,7 @@ if Previous then
 	Previous:Destroy()
 end
 local Suite = {
-	Version = "2026-12-03.3",
+	Version = "2026-12-03.4",
 	Flags = {},
 	Settings = {Fov = 180, HeadChance = 40, HitChance = 100, AimRange = 1000, PlayersRange = 1500, DinosRange = 1500, ResourcesRange = 600, LootRange = 800, IgnoreTribe = true, AimPlayers = true, AimWild = true, AimTames = false, TameRange = 100, Seed = "Any compatible seed"},
 	Connections = {}, Hooks = {}, Orders = {}, Entries = {}, Creatures = {}, PendingModels = {}, Virtual = {}, Native = {}, Controls = {}, Labels = {}, Failures = {}, Cooldowns = {}, ResourceTypes = {},
@@ -92,9 +92,11 @@ function Suite.Destroy(Self)
 		if Entry.Highlight then Entry.Highlight:Destroy() end
 		if Entry.Label then Entry.Label:Destroy() end
 		if Entry.Bar then Entry.Bar:Destroy() end
+		if Entry.TamingLabel then Entry.TamingLabel:Destroy() end
 	end
 	if Self.Library then Self.Library:Destroy() end
 	if Self.Overlay then Self.Overlay:Destroy() end
+	if Self.TamingOverlay then Self.TamingOverlay:Destroy() end
 	if Environment.PrimalEvolvedSuite == Self then Environment.PrimalEvolvedSuite = nil end
 end
 
@@ -389,10 +391,7 @@ function Suite.Render(Self)
 			if Definition then Text ..= "\n" .. Definition.name end
 		elseif Entry.Kind == "Dinos" then
 			Text ..= "\n" .. tostring(Model:GetAttribute("State") or "") .. (Wild and " · Wild" or " · " .. tostring(Model:GetAttribute("OwnerName") or Owner))
-			if Wild and Self.Flags.TamingInfo then
-				local Torpor, Maximum = Model:GetAttribute("Torpor"), Model:GetAttribute("MaxTorpor")
-				if type(Torpor) == "number" and type(Maximum) == "number" and Maximum > 0 then Text ..= string.format("\nTorpor %.0f / %.0f", Torpor, Maximum) end
-			end
+
 		end
 		local Size = math.floor(14 * math.clamp(1 / (1 + Distance / 1200), 0.68, 1))
 		if Text ~= Entry.LastText or Size ~= Entry.LastSize then
@@ -555,14 +554,18 @@ end
 function Suite.InstallCombat(Self)
 	Self:Install(Self.Native.Net, "fire", function(Original)
 		return function(Name, ...)
-			if Self.Dead or Name ~= "Fire" and Name ~= "FireGun" or not Self.Flags.Silent then return Original(Name, ...) end
+			if Self.Dead or Name ~= "Fire" and Name ~= "FireGun" or not Self.Flags.Silent and not Self.Flags.TamingInfo then return Original(Name, ...) end
 			local Args = table.pack(...)
-			local Success, Failure = pcall(Self.Redirect, Self, Name, Args)
-			if not Success then
-				Self.CombatStatus = "Aim integration: " .. tostring(Failure)
-				return Original(Name, ...)
+			if Self.Flags.Silent then
+				local Success, Failure = pcall(Self.Redirect, Self, Name, Args)
+				if not Success then Self.CombatStatus = "Aim integration: " .. tostring(Failure); Args = table.pack(...) end
 			end
-			return Original(Name, table.unpack(Args, 1, Args.n))
+			local Results = table.pack(Original(Name, table.unpack(Args, 1, Args.n)))
+			if Self.Flags.TamingInfo then
+				local Success, Failure = pcall(Self.RecordTranq, Self, Name, Args)
+				if not Success then Self.Failures.TamingActivity = tostring(Failure) end
+			end
+			return table.unpack(Results, 1, Results.n)
 		end
 	end)
 	Self:Install(Self.Native.ProjectileView, "predict", function(Original)
@@ -817,7 +820,7 @@ end
 function Suite.Step(Self)
 	if not Self.Ready or Self.Dead then return end
 	local _, Root = Self:Character()
-	if not Root then Self:RestoreInventory(); Self.InfoEntry = nil; return end
+	if not Root then Self:RestoreInventory(); return end
 	local Now = os.clock()
 	for Model, AddedAt in Self.PendingModels do
 		Self:Track(Model)
@@ -952,80 +955,112 @@ function Suite.TamingData(Self, Entry)
 	return Data
 end
 
-function Suite.UpdateTamingHud(Self)
-	local Camera = workspace.CurrentCamera
-	local _, Root = Self:Character()
-	if not Self.Flags.TamingInfo or not Self.Ready or not Camera or not Root then
-		Self.InfoEntry, Self.InfoData = nil, nil
-		if Self.TamingHud then Self.TamingHud.Visible = false end
-		return
+
+function Suite.TranqItem(Self, Index)
+	local Definition, _, Snapshot = Self:Held()
+	local Profile = Definition and Definition.ranged
+	if not Profile or Profile.kind ~= "gun" and Profile.kind ~= "fire" then return end
+	local State = Self.Native.Ranged.state()
+	local Ammo = Profile.ammo[Index or State.ammo or 1]
+	if Ammo and (Ammo.torporMult or 0) > 0 then return Profile, Ammo, State, Snapshot end
+end
+
+function Suite.NativeTranqTarget(Self)
+	local Target = Self.Native.Interact.getTarget()
+	local Entry = Target and Target.kind == "creature" and Self.Creatures[Target.id]
+	if Entry and Entry.Model.Parent and Entry.Model:GetAttribute("Owner") == "w" and Entry.Model:GetAttribute("State") ~= "Dead" and (not Target.inst or Target.inst == Entry.Model) then return Entry end
+end
+
+function Suite.TranqFocus(Self)
+	if not Self:CanAct() then return end
+	local Profile, _, State = Self:TranqItem()
+	if not Profile then return end
+	if Self.Flags.Silent and Self.Settings.HitChance > 0 then
+		local Character, Root = Self:Character()
+		local Origin = (Character:FindFirstChild("Head") or Root).Position
+		local Solution = Self:ShotSolution(Origin, Profile, State.drawing and State.charge or 1, false)
+		if Solution then
+			local Entry = Solution.Entry
+			if Entry.Kind == "Dinos" and Entry.Model:GetAttribute("Owner") == "w" then return Entry end
+			return
+		end
 	end
-	local Center = Camera.ViewportSize / 2
-	local function Score(Entry)
-		if not Entry or Entry.Kind ~= "Dinos" or not Entry.Model.Parent or Entry.Model:GetAttribute("Owner") ~= "w" or Entry.Model:GetAttribute("State") == "Dead" then return end
-		local Part = Self:Main(Entry)
-		if not Part or (Part.Position - Root.Position).Magnitude > Self.Settings.TameRange then return end
-		local Position, OnScreen = Camera:WorldToViewportPoint(Part.Position)
-		local Distance = (Vector2.new(Position.X, Position.Y) - Center).Magnitude
-		if OnScreen and Distance <= Self.Settings.Fov then return Distance end
+	local Entry = Self:NativeTranqTarget()
+	if Entry and Entry.Model:GetAttribute("State") ~= "Unconscious" then return Entry end
+end
+
+function Suite.RecordTranq(Self, Name, Args)
+	local Profile, Ammo, _, Snapshot = Self:TranqItem(Name == "Fire" and Args[2] or nil)
+	if not Profile or Snapshot.active ~= Args[1] or Name == "FireGun" and Profile.kind ~= "gun" or Name == "Fire" and Profile.kind ~= "fire" then return end
+	local Sequence = Name == "FireGun" and Args[9] or Args[10]
+	local Shot = Self.Shot
+	local Entry
+	if Self.Flags.Silent and Shot and Shot.Id == Sequence and os.clock() <= Shot.Until then
+		Entry = Shot.Entry
+	else
+		Entry = Self:NativeTranqTarget()
 	end
-	local Best, Cost
-	for _, Entry in Self.Creatures do
-		local Distance = Score(Entry)
-		if Distance and (not Cost or Distance < Cost) then Best, Cost = Entry, Distance end
+	if Entry and Entry.Kind == "Dinos" and Entry.Model.Parent and Entry.Model:GetAttribute("Owner") == "w" and Entry.Model:GetAttribute("State") ~= "Dead" then
+		Entry.TranqUntil = os.clock() + math.clamp((Profile.lifetime or 0) + (Ammo.delaySeconds or 0) + 3, 5, 20)
 	end
-	local Previous = Score(Self.InfoEntry)
-	if Previous and Best ~= Self.InfoEntry and (os.clock() < (Self.NextInfoSwitch or 0) or not Cost or Cost >= Previous * 0.75 - 12) then Best = Self.InfoEntry end
-	if Best ~= Self.InfoEntry then
-		Self.InfoEntry = Best
-		Self.NextInfoSwitch = os.clock() + 0.6
-		if Self.InfoFoods then Self.InfoFoods.CanvasPosition = Vector2.zero end
+end
+
+function Suite.RemoveTamingVisual(Self, Entry)
+	if Entry.TamingLabel then Entry.TamingLabel:Destroy(); Entry.TamingLabel = nil end
+	Entry.TamingUi, Entry.TamingStats = nil, nil
+end
+
+function Suite.DrawTaming(Self, Entry, Part, Camera)
+	local Data = Self:TamingData(Entry)
+	Entry.TamingStats = Data
+	local Library = Self.Library
+	if not Entry.TamingLabel then
+		Entry.TamingLabel = Library:Create("BillboardGui", {Name = "PrimalTamingESP", Parent = Self.TamingOverlay, Adornee = Part, AlwaysOnTop = true, Active = true, SizeOffset = Vector2.new(0, 0.5)})
+		local Panel = Library:Create("Frame", {Parent = Entry.TamingLabel, Size = UDim2.fromScale(1, 1), BackgroundColor3 = Color3.fromRGB(18, 22, 30), BackgroundTransparency = 0.12, BorderSizePixel = 0})
+		Library:Create("UICorner", {Parent = Panel, CornerRadius = UDim.new(0, 8)})
+		local Ui = {}
+		Entry.TamingUi = Ui
+		Ui.Title = Library:Create("TextLabel", {Parent = Panel, Position = UDim2.fromOffset(10, 7), Size = UDim2.new(1, -20, 0, 20), BackgroundTransparency = 1, Font = Enum.Font.GothamMedium, TextSize = 13, TextColor3 = Color3.new(1, 1, 1), TextXAlignment = Enum.TextXAlignment.Left})
+		Ui.Torpor = Library:Create("TextLabel", {Parent = Panel, Position = UDim2.fromOffset(10, 29), Size = UDim2.new(1, -20, 0, 18), BackgroundTransparency = 1, Font = Enum.Font.GothamMedium, TextSize = 11, TextColor3 = Color3.fromRGB(202, 161, 255), TextXAlignment = Enum.TextXAlignment.Left})
+		local Bar = Library:Create("Frame", {Parent = Panel, Position = UDim2.fromOffset(10, 51), Size = UDim2.new(1, -20, 0, 6), BorderSizePixel = 0, BackgroundColor3 = Color3.fromRGB(55, 48, 68)})
+		Ui.Fill = Library:Create("Frame", {Parent = Bar, Size = UDim2.fromScale(0, 1), BorderSizePixel = 0, BackgroundColor3 = Color3.fromRGB(176, 111, 245)})
+		Ui.Scroll = Library:Create("ScrollingFrame", {Parent = Panel, Position = UDim2.fromOffset(10, 64), Size = UDim2.new(1, -20, 1, -74), BackgroundTransparency = 1, BorderSizePixel = 0, Active = true, ScrollBarThickness = 4, ScrollingDirection = Enum.ScrollingDirection.Y, CanvasSize = UDim2.fromOffset(0, 0)})
+		Ui.Timing = Library:Create("TextLabel", {Parent = Ui.Scroll, Position = UDim2.fromOffset(0, 0), Size = UDim2.new(1, -8, 0, 0), BackgroundTransparency = 1, Font = Enum.Font.GothamMedium, TextSize = 11, TextScaled = false, TextWrapped = true, TextColor3 = Color3.fromRGB(227, 230, 236), TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top})
+		Ui.Foods = Library:Create("TextLabel", {Parent = Ui.Scroll, BackgroundTransparency = 1, Size = UDim2.new(1, -8, 0, 0), Font = Enum.Font.GothamMedium, TextSize = 11, TextScaled = false, TextWrapped = true, TextColor3 = Color3.fromRGB(212, 218, 228), TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top})
 	end
-	if not Best then Self.InfoData = nil; if Self.TamingHud then Self.TamingHud.Visible = false end; return end
-	local Data = Self:TamingData(Best)
-	Self.InfoData = Data
-	if not Self.TamingHud then
-		local Library = Self.Library
-		Self.TamingHud = Library:Create("Frame", {Name = "TamingIndicators", Parent = Self.Overlay, Visible = false, BackgroundColor3 = Color3.fromRGB(18, 22, 30), BackgroundTransparency = 0.12, BorderSizePixel = 0, AnchorPoint = Vector2.new(1, 0)})
-		Library:Create("UICorner", {Parent = Self.TamingHud, CornerRadius = UDim.new(0, 8)})
-		Self.InfoTitle = Library:Create("TextLabel", {Parent = Self.TamingHud, Position = UDim2.fromOffset(10, 8), Size = UDim2.new(1, -20, 0, 20), BackgroundTransparency = 1, Font = Enum.Font.GothamMedium, TextSize = 14, TextColor3 = Color3.new(1, 1, 1), TextXAlignment = Enum.TextXAlignment.Left})
-		Self.InfoTorpor = Library:Create("TextLabel", {Parent = Self.TamingHud, Position = UDim2.fromOffset(10, 31), Size = UDim2.new(1, -20, 0, 18), BackgroundTransparency = 1, Font = Enum.Font.GothamMedium, TextSize = 12, TextColor3 = Color3.fromRGB(202, 161, 255), TextXAlignment = Enum.TextXAlignment.Left})
-		local Bar = Library:Create("Frame", {Parent = Self.TamingHud, Position = UDim2.fromOffset(10, 53), Size = UDim2.new(1, -20, 0, 6), BorderSizePixel = 0, BackgroundColor3 = Color3.fromRGB(55, 48, 68)})
-		Self.InfoFill = Library:Create("Frame", {Parent = Bar, Size = UDim2.fromScale(0, 1), BorderSizePixel = 0, BackgroundColor3 = Color3.fromRGB(176, 111, 245)})
-		Self.InfoFoods = Library:Create("ScrollingFrame", {Parent = Self.TamingHud, Position = UDim2.fromOffset(10, 67), Size = UDim2.new(1, -20, 1, -77), BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 4, ScrollingDirection = Enum.ScrollingDirection.Y, CanvasSize = UDim2.fromOffset(0, 0)})
-		Self.InfoTiming = Library:Create("TextLabel", {Parent = Self.InfoFoods, Position = UDim2.fromOffset(0, 0), Size = UDim2.new(1, -8, 0, 0), BackgroundTransparency = 1, Font = Enum.Font.GothamMedium, TextSize = 11, TextScaled = false, TextWrapped = true, TextColor3 = Color3.fromRGB(227, 230, 236), TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top})
-		Self.InfoFoodText = Library:Create("TextLabel", {Parent = Self.InfoFoods, BackgroundTransparency = 1, Size = UDim2.new(1, -8, 0, 0), Font = Enum.Font.GothamMedium, TextSize = 11, TextScaled = false, TextWrapped = true, TextColor3 = Color3.fromRGB(212, 218, 228), TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top})
-	end
-	local Inset = GuiService:GetGuiInset()
-	local Width = math.min(340, Camera.ViewportSize.X - 24)
-	local Height = math.min(390, Camera.ViewportSize.Y - Inset.Y - 80)
-	Self.TamingHud.Position = UDim2.new(1, -12, 0, Inset.Y + 66)
-	Self.TamingHud.Size = UDim2.fromOffset(Width, math.max(80, Height))
-	Self.TamingHud.Visible = true
-	local Definition = Self.Native.Creatures.get(Best.Model:GetAttribute("Species"))
-	Self.InfoTitle.Text = (Definition and Definition.name or Best.Model.Name) .. " · Lv " .. tostring(Data.Level or "?")
-	Self.InfoTorpor.Text = Data.Maximum and string.format("Torpor %.1f / %.1f · %.0f%%", Data.Torpor, Data.Maximum, Data.Torpor / Data.Maximum * 100) or "Torpor not replicated yet"
-	Self.InfoFill.Size = UDim2.fromScale(Data.Maximum and Data.Torpor / Data.Maximum or 0, 1)
-	local Lines = {}
+	local Ui = Entry.TamingUi
+	local Width = math.min(330, Camera.ViewportSize.X - 24)
+	local Height = math.clamp(Camera.ViewportSize.Y * 0.45, 150, 300)
+	local Frame, Size = Part.CFrame, Part.Size
+	local HalfHeight = (math.abs(Frame.RightVector.Y) * Size.X + math.abs(Frame.UpVector.Y) * Size.Y + math.abs(Frame.LookVector.Y) * Size.Z) / 2
+	Entry.TamingLabel.Adornee = Part
+	Entry.TamingLabel.StudsOffsetWorldSpace = Vector3.new(0, HalfHeight + 1.25, 0)
+	Entry.TamingLabel.Size = UDim2.fromOffset(Width, Height)
+	Entry.TamingLabel.MaxDistance = Self.Settings.TameRange
+	local Definition = Self.Native.Creatures.get(Entry.Model:GetAttribute("Species"))
+	Ui.Title.Text = (Definition and Definition.name or Entry.Model.Name) .. " · Lv " .. tostring(Data.Level or "?")
+	Ui.Torpor.Text = Data.Maximum and string.format("Torpor %.1f / %.1f · %.0f%%", Data.Torpor, Data.Maximum, Data.Torpor / Data.Maximum * 100) or "Torpor not replicated yet"
+	Ui.Fill.Size = UDim2.fromScale(Data.Maximum and Data.Torpor / Data.Maximum or 0, 1)
+	local Lines = {Entry.TamingReason}
 	if Data.Knockout then
 		table.insert(Lines, "Unconscious · tame " .. (Data.Progress and string.format("%.1f%%", Data.Progress * 100) or "unknown"))
 		if Data.Wake then
 			table.insert(Lines, "Wake ~" .. Self:Duration(Data.Wake) .. " (" .. Data.WakeSource .. ")")
 		elseif Data.Rising then
-			table.insert(Lines, "Torpor rising; wake timer pending. Decay-only ~" .. Self:Duration(Data.BaseWake))
+			table.insert(Lines, "Torpor rising; wake pending. Decay-only ~" .. Self:Duration(Data.BaseWake))
 		else
 			table.insert(Lines, "Wake time unknown; waiting for torpor data")
 		end
 		if Data.ActiveFood then table.insert(Lines, "Finish ~" .. Self:Duration(Data.Finish) .. " with continued " .. Data.ActiveFood.Name) end
 		table.insert(Lines, Data.Comparison or "Wake timing applies to knockout taming")
 	elseif Data.Maximum then
-		table.insert(Lines, Data.Torpor >= Data.Maximum and "KO threshold reached; waiting for unconscious state" or string.format("Awake · %.1f more torpor to knockout", Data.Maximum - Data.Torpor))
+		table.insert(Lines, Data.Torpor >= Data.Maximum and "KO threshold reached; awaiting unconscious state" or string.format("Awake · %.1f more torpor to knockout", Data.Maximum - Data.Torpor))
 		if Data.KnockoutIn then table.insert(Lines, "Projected KO ~" .. Self:Duration(Data.KnockoutIn) .. " if current rise continues") else table.insert(Lines, "Pending tranq effects are not replicated") end
 	end
 	if Data.Profile and Data.Profile.method == "Passive" then table.insert(Lines, "Passive tame; knockout is not its taming method") end
 	local Timing = table.concat(Lines, "\n")
-	Self.InfoTiming.Text = Timing
-	Self.InfoTiming.TextColor3 = Data.Comparison and Data.Comparison:find("Wake risk", 1, true) and Color3.fromRGB(255, 158, 125) or Color3.fromRGB(227, 230, 236)
+	Ui.Timing.Text = Timing
+	Ui.Timing.TextColor3 = Data.Comparison and Data.Comparison:find("Wake risk", 1, true) and Color3.fromRGB(255, 158, 125) or Color3.fromRGB(227, 230, 236)
 	local Foods = {"Accepted foods · counts are alternatives:"}
 	for _, Food in Data.Foods do
 		local Text = Food.Name .. ": " .. (Food.Count and tostring(Food.Count) .. " remaining" or "remaining unknown") .. " (" .. Food.Total .. " total)"
@@ -1033,17 +1068,58 @@ function Suite.UpdateTamingHud(Self)
 		table.insert(Foods, Text)
 	end
 	if #Data.Foods == 0 then table.insert(Foods, Data.Profile and "Waiting for level and food data" or "No standard taming-food profile") end
-	table.insert(Foods, "Times assume continued food supply; ongoing sedative effects are unknown.")
+	table.insert(Foods, "Times assume food supply; pending sedative effects are unknown.")
 	local Text = table.concat(Foods, "\n")
-	if Text ~= Self.LastFoodText or Timing ~= Self.LastTimingText or Width ~= Self.LastFoodWidth then
-		Self.LastFoodText, Self.LastTimingText, Self.LastFoodWidth = Text, Timing, Width
+	if Text ~= Ui.LastFoodText or Timing ~= Ui.LastTiming or Width ~= Ui.LastWidth then
+		Ui.LastFoodText, Ui.LastTiming, Ui.LastWidth = Text, Timing, Width
 		local TimingSize = TextService:GetTextSize(Timing, 11, Enum.Font.GothamMedium, Vector2.new(Width - 28, 10000))
-		local Size = TextService:GetTextSize(Text, 11, Enum.Font.GothamMedium, Vector2.new(Width - 28, 10000))
-		Self.InfoTiming.Size = UDim2.new(1, -8, 0, TimingSize.Y + 6)
-		Self.InfoFoodText.Text = Text
-		Self.InfoFoodText.Position = UDim2.fromOffset(0, TimingSize.Y + 16)
-		Self.InfoFoodText.Size = UDim2.new(1, -8, 0, Size.Y + 8)
-		Self.InfoFoods.CanvasSize = UDim2.fromOffset(0, TimingSize.Y + Size.Y + 24)
+		local FoodSize = TextService:GetTextSize(Text, 11, Enum.Font.GothamMedium, Vector2.new(Width - 28, 10000))
+		Ui.Timing.Size = UDim2.new(1, -8, 0, TimingSize.Y + 6)
+		Ui.Foods.Text = Text
+		Ui.Foods.Position = UDim2.fromOffset(0, TimingSize.Y + 16)
+		Ui.Foods.Size = UDim2.new(1, -8, 0, FoodSize.Y + 8)
+		Ui.Scroll.CanvasSize = UDim2.fromOffset(0, TimingSize.Y + FoodSize.Y + 24)
+	end
+end
+
+function Suite.UpdateTamingEsp(Self)
+	local Camera = workspace.CurrentCamera
+	local _, Root = Self:Character()
+	if not Self.Flags.TamingInfo or not Self.Ready or not Camera or not Root then
+		for _, Entry in Self.Creatures do Self:RemoveTamingVisual(Entry) end
+		return
+	end
+	local Focus = Self:TranqFocus()
+	local Snapshot = Self.Native.Inventory.snapshot()
+	local Container = Snapshot and Snapshot.ext
+	for _, Entry in Self.Creatures do
+		local Model = Entry.Model
+		local State = Model:GetAttribute("State")
+		if not Model.Parent or Model:GetAttribute("Owner") ~= "w" or State == "Dead" then
+			Entry.TranqUntil, Entry.LocalTaming = nil, nil
+			Self:RemoveTamingVisual(Entry)
+			continue
+		end
+		local Recent = os.clock() <= (Entry.TranqUntil or 0)
+		local Open = Container and Container.kind == "taming" and Container.creature == Entry.Id
+		if State == "Unconscious" then
+			if Recent or Open then Entry.LocalTaming = true end
+		else
+			Entry.LocalTaming = nil
+		end
+		local Tamer = Model:GetAttribute("Tamer")
+		local Mine = Tamer == Player.Name or Tamer == Player.UserId or Tamer == tostring(Player.UserId)
+		local Profile = Self.Native.TameMath.species(Model:GetAttribute("Species"))
+		local Taming = Open or Entry.LocalTaming or Mine and type(Model:GetAttribute("TameProgress")) == "number" and (State == "Unconscious" or Profile and Profile.method == "Passive")
+		Entry.TamingReason = Taming and "Actively taming" or Focus == Entry and "Tranq target" or Recent and "Recent tranq attempt" or nil
+		local Part = Self:Main(Entry)
+		local Visible = false
+		if Part then local _, OnScreen = Camera:WorldToViewportPoint(Part.Position); Visible = OnScreen end
+		if Entry.TamingReason and Part and Visible and (Part.Position - Root.Position).Magnitude <= Self.Settings.TameRange then
+			Self:DrawTaming(Entry, Part, Camera)
+		else
+			Self:RemoveTamingVisual(Entry)
+		end
 	end
 end
 
@@ -1076,14 +1152,14 @@ local Sliders = {}
 for _, Row in {
 	{"Silent", "Silent aim", "Combat"}, {"MeleePlayers", "Player melee aura", "Combat"}, {"MeleeDinos", "Dinosaur melee aura", "Combat"}, {"Harvest", "Harvest aura", "Combat"},
 	{"Players", "Player ESP", "ESP"}, {"Wild", "Wild dinosaur ESP", "ESP"}, {"Tames", "Tamed dinosaur ESP", "ESP"}, {"Resources", "Resource ESP", "ESP"}, {"Loot", "Bags, corpses and containers ESP", "ESP"},
-	{"TamingInfo", "Torpor and taming indicators", "Tames"}, {"FeedTame", "Feed selected injured tame", "Tames"}, {"AutoMount", "Auto mount", "Tames"}, {"MountAttack", "Mounted attack assistance", "Tames"}, {"Reminders", "Breeding and imprint reminders", "Tames"},
+	{"TamingInfo", "Taming ESP", "Tames"}, {"FeedTame", "Feed selected injured tame", "Tames"}, {"AutoMount", "Auto mount", "Tames"}, {"MountAttack", "Mounted attack assistance", "Tames"}, {"Reminders", "Breeding and imprint reminders", "Tames"},
 	{"Pickup", "Nearby dropped-bag pickup", "Utility"}, {"Crops", "Tend nearby owned crop plot", "Utility"}, {"Sprint", "Automatic native sprint", "Utility"}, {"NoShake", "Disable camera shake", "Utility"}
 } do
 	local Key, Label, Tab = table.unpack(Row)
 	Suite.Flags[Key] = false
 	Suite.Controls[Key] = Tabs[Tab]:Toggle(Label, {location = Suite.Flags, flag = Key, default = false}, function(Value)
 		if not Value and Key == "Crops" then Suite:RestoreInventory() end
-		if not Value and Key == "TamingInfo" then Suite.InfoEntry = nil; Suite.InfoData = nil; if Suite.TamingHud then Suite.TamingHud.Visible = false end end
+		if not Value and Key == "TamingInfo" then for _, Entry in Suite.Creatures do Suite:RemoveTamingVisual(Entry) end end
 		if not Value and Key == "Sprint" then Suite:Input("Sprint", false) end
 		if not Value and Key == "Silent" then Suite.Shot = nil; Suite.AimEntry = nil end
 	end)
@@ -1091,7 +1167,7 @@ end
 for _, Row in {
 	{"Fov", "Aim circle radius", 30, 600, "Combat"}, {"HeadChance", "Head targeting chance %", 0, 100, "Combat"}, {"HitChance", "Silent aim chance %", 0, 100, "Combat"}, {"AimRange", "Maximum aim range", 25, 2000, "Combat"},
 	{"PlayersRange", "Player ESP distance", 50, 5000, "ESP"}, {"DinosRange", "Dinosaur ESP distance", 50, 5000, "ESP"}, {"ResourcesRange", "Resource ESP distance", 25, 2000, "ESP"}, {"LootRange", "Loot ESP distance", 25, 3000, "ESP"},
-	{"TameRange", "Taming indicator range", 10, 500, "Tames"}
+	{"TameRange", "Taming ESP range", 10, 500, "Tames"}
 } do
 	local Key, Label, Minimum, Maximum, Tab = table.unpack(Row)
 	local Control = Tabs[Tab]:Slider(Label, {location = Suite.Settings, flag = Key, default = Suite.Settings[Key], min = Minimum, max = Maximum, precise = true, decimals = 0, step = 1}, function() Suite.SaveAt = os.clock() + 0.75 end)
@@ -1126,7 +1202,7 @@ end
 Suite.Controls.Seed = Utility:Dropdown("Crop seed", {flag = "CropSeed", list = {"Any compatible seed"}}, function(Value) Suite.Settings.Seed = Value; Suite.SaveAt = os.clock() + 0.75 end)
 Suite.Labels.Status = Combat:Label(Suite.Status, {height = 80, textSize = 11})
 Suite.Labels.Taming = Tames:Label(Suite.TameStatus, {height = 100, textSize = 11})
-Tames:Label("Enable indicators and look toward a wild dinosaur. Food counts are alternatives. Knockout and wake projections are estimates; pending sedative effects are not replicated.", {height = 90, textSize = 11})
+Tames:Label("Taming ESP appears above your tranq targets, recent tranq attempts and active tames. It is independent of dinosaur ESP. Food counts and timers keep their stated assumptions.", {height = 90, textSize = 11})
 Utility:Label("Settings save. Automation starts off. Gathering and crop tending operate within native interaction range.", {height = 65, textSize = 11})
 Suite.Controls.Copy = Utility:Button("Copy diagnostics", function()
 	local State = Suite.Native.Ranged and Suite.Native.Ranged.state() or {}
@@ -1166,6 +1242,12 @@ Suite.Overlay.ResetOnSpawn = false
 Suite.Overlay.IgnoreGuiInset = true
 Suite.Overlay.DisplayOrder = 999999
 Suite.Overlay.Parent = Library.RootGui.Parent
+Suite.TamingOverlay = Instance.new("ScreenGui")
+Suite.TamingOverlay.Name = "PrimalTamingESP"
+Suite.TamingOverlay.ResetOnSpawn = false
+Suite.TamingOverlay.IgnoreGuiInset = true
+Suite.TamingOverlay.DisplayOrder = 999999
+Suite.TamingOverlay.Parent = Player:FindFirstChild("PlayerGui")
 Suite.Circle = Instance.new("Frame")
 Suite.Circle.BackgroundTransparency = 1
 Suite.Circle.AnchorPoint = Vector2.new(0.5, 0.5)
@@ -1185,7 +1267,7 @@ function Suite.UpdateUi(Self)
 	Self.Labels.Status:Refresh(Self.Status .. "\n" .. Self.CombatStatus .. "\n" .. tostring(Self.InventoryStatus))
 	Self.Labels.Taming:Refresh(Self.TameStatus .. "\n" .. Self.Alert)
 	if not Self.Ready then return end
-	Self:UpdateTamingHud()
+	Self:UpdateTamingEsp()
 	if not Self.UiReady then
 		Self.UiReady = true
 		Self.Controls.Materials:Clear(false)
@@ -1244,7 +1326,7 @@ function Suite.UpdateUi(Self)
 	end
 end
 
-table.insert(Suite.Connections, Player.CharacterRemoving:Connect(function() Suite:RestoreInventory(); Suite.InfoEntry = nil; Suite.Shot = nil end))
+table.insert(Suite.Connections, Player.CharacterRemoving:Connect(function() Suite:RestoreInventory(); for _, Entry in Suite.Creatures do Suite:RemoveTamingVisual(Entry) end; Suite.Shot = nil end))
 table.insert(Suite.Connections, Player.OnTeleport:Connect(function(State) if State == Enum.TeleportState.Started then Suite:Save(); Suite:RestoreInventory() end end))
 local NextRender, NextUi = 0, 0
 table.insert(Suite.Connections, RunService.RenderStepped:Connect(function()
@@ -1273,7 +1355,7 @@ task.spawn(function()
 			for Segment in Name:gmatch("[^/]+") do Module = Module:WaitForChild(Segment, 30); assert(Module, "Missing native module " .. Name) end
 			Suite.Native[Key] = require(Module)
 		end
-		for Key, Name in {Inventory = "InventoryUI", Health = "CreatureHealth", View = "CreatureView", Tames = "TameStore", Tribes = "TribeStore", Understory = "Understory", Input = "InputMap", Ranged = "RangedController", ProjectileView = "ProjectileView", Camera = "CameraController"} do
+		for Key, Name in {Inventory = "InventoryUI", Health = "CreatureHealth", View = "CreatureView", Tames = "TameStore", Tribes = "TribeStore", Understory = "Understory", Input = "InputMap", Ranged = "RangedController", ProjectileView = "ProjectileView", Camera = "CameraController", Interact = "InteractController"} do
 			if Suite.Dead then return end
 			local Module = Client:WaitForChild(Name, 30)
 			assert(Module, "Missing native client module " .. Name)
@@ -1289,7 +1371,7 @@ task.spawn(function()
 		end))
 		table.insert(Suite.Connections, workspace.DescendantRemoving:Connect(function(Object)
 			local Entry = Suite.Entries[Object]
-			if Entry then Suite:RemoveVisual(Entry); Suite.Entries[Object] = nil; if Suite.Creatures[Entry.Id] == Entry then Suite.Creatures[Entry.Id] = nil end end
+			if Entry then Suite:RemoveVisual(Entry); Suite:RemoveTamingVisual(Entry); Suite.Entries[Object] = nil; if Suite.Creatures[Entry.Id] == Entry then Suite.Creatures[Entry.Id] = nil end end
 			Suite.PendingModels[Object] = nil
 		end))
 		for Index, Object in workspace:GetDescendants() do
