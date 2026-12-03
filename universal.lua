@@ -42,6 +42,8 @@ local Config = {
 	ShowFov = true,
 	ShowLine = true,
 	ShowBox = true,
+	Highlights = false,
+	HealthBars = false,
 }
 
 local State = {
@@ -99,6 +101,40 @@ local function ReleaseTool()
 	end
 end
 
+local function HideESP(Record)
+	local ESP = Record.ESP
+	if not ESP then
+		return
+	end
+	if ESP.Highlight then
+		ESP.Highlight.Enabled = false
+	end
+	if ESP.Background then
+		ESP.Background.Visible = false
+	end
+	if ESP.Fill then
+		ESP.Fill.Visible = false
+	end
+end
+
+local function RemoveESP(Record)
+	local ESP = Record.ESP
+	if not ESP then
+		return
+	end
+	if ESP.Highlight then
+		ESP.Highlight:Destroy()
+	end
+	for _, Key in {"Background", "Fill"} do
+		if ESP[Key] then
+			pcall(function()
+				ESP[Key]:Remove()
+			end)
+		end
+	end
+	Record.ESP = nil
+end
+
 function State.Unload()
 	if not State.Running then
 		return
@@ -116,6 +152,7 @@ function State.Unload()
 		Connection:Disconnect()
 	end
 	for _, Record in State.Records do
+		RemoveESP(Record)
 		for _, Connection in Record.Connections do
 			Connection:Disconnect()
 		end
@@ -145,7 +182,7 @@ end
 
 Slot.Current = State
 
-local function IsEligible(Record)
+local function IsEligible(Record, AllowProtected)
 	if not Record or Record.Player == LocalPlayer or Record.Player.Parent ~= Players then
 		return false
 	end
@@ -154,13 +191,150 @@ local function IsEligible(Record)
 	if not Character or Character ~= Record.Player.Character or not Character.Parent or not Humanoid or Humanoid.Parent ~= Character or Humanoid.Health <= 0 then
 		return false
 	end
-	if next(Record.ForceFields) then
+	if not AllowProtected and next(Record.ForceFields) then
 		return false
 	end
 	if Config.TeamCheck and not LocalPlayer.Neutral and not Record.Player.Neutral and LocalPlayer.Team and Record.Player.Team == LocalPlayer.Team then
 		return false
 	end
 	return true
+end
+
+local function GetScreenBounds(Record, Camera)
+	local CameraFrame = Camera.CFrame
+	local Minimum = Vector3.new(math.huge, math.huge, math.huge)
+	local Maximum = Vector3.new(-math.huge, -math.huge, -math.huge)
+	local Found = false
+	for _, Part in Record.Parts do
+		if Part.Parent ~= Record.Character or Part.Transparency >= 1 then
+			continue
+		end
+		local Frame = CameraFrame:ToObjectSpace(Part.CFrame)
+		local Half = Part.Size * 0.5
+		local Right, Up, Look = Frame.RightVector, Frame.UpVector, Frame.LookVector
+		local Extent = Vector3.new(
+			math.abs(Right.X) * Half.X + math.abs(Up.X) * Half.Y + math.abs(Look.X) * Half.Z,
+			math.abs(Right.Y) * Half.X + math.abs(Up.Y) * Half.Y + math.abs(Look.Y) * Half.Z,
+			math.abs(Right.Z) * Half.X + math.abs(Up.Z) * Half.Y + math.abs(Look.Z) * Half.Z
+		)
+		Minimum = Minimum:Min(Frame.Position - Extent)
+		Maximum = Maximum:Max(Frame.Position + Extent)
+		Found = true
+	end
+	if not Found or Maximum.Z >= -0.05 then
+		return nil
+	end
+	local Left, Top, Right, Bottom = math.huge, math.huge, -math.huge, -math.huge
+	for Index = 0, 7 do
+		local Point = Vector3.new(
+			Index % 2 == 0 and Minimum.X or Maximum.X,
+			math.floor(Index / 2) % 2 == 0 and Minimum.Y or Maximum.Y,
+			Index < 4 and Minimum.Z or Maximum.Z
+		)
+		local Screen = Camera:WorldToViewportPoint(CameraFrame:PointToWorldSpace(Point))
+		Left = math.min(Left, Screen.X)
+		Top = math.min(Top, Screen.Y)
+		Right = math.max(Right, Screen.X)
+		Bottom = math.max(Bottom, Screen.Y)
+	end
+	local Viewport = Camera.ViewportSize
+	if Right <= 0 or Left >= Viewport.X or Bottom <= 0 or Top >= Viewport.Y then
+		return nil
+	end
+	Top = math.clamp(Top, 0, Viewport.Y)
+	Bottom = math.clamp(Bottom, 0, Viewport.Y)
+	if Bottom - Top < 3 then
+		return nil
+	end
+	local X = Left >= 7 and Left - 7 or Right + 2
+	return math.clamp(math.floor(X), 0, math.max(Viewport.X - 5, 0)), math.floor(Top), math.ceil(Bottom)
+end
+
+local function UpdateESP(Camera)
+	if not Config.Highlights and not Config.HealthBars then
+		if State.ESPActive then
+			for _, Record in State.Records do
+				RemoveESP(Record)
+			end
+			State.ESPActive = false
+		end
+		return
+	end
+	State.ESPActive = true
+	for _, Record in State.Records do
+		local ESP = Record.ESP
+		if ESP and not Config.Highlights and ESP.Highlight then
+			ESP.Highlight:Destroy()
+			ESP.Highlight = nil
+		end
+		if ESP and not Config.HealthBars then
+			for _, Key in {"Background", "Fill"} do
+				if ESP[Key] then
+					ESP[Key]:Remove()
+					ESP[Key] = nil
+				end
+			end
+		end
+		local Root = Record.Root
+		if not Camera or not IsEligible(Record, true) or not Root or Root.Parent ~= Record.Character or (Root.Position - Camera.CFrame.Position).Magnitude > Config.Distance then
+			HideESP(Record)
+			continue
+		end
+		ESP = ESP or {}
+		Record.ESP = ESP
+		if Config.Highlights then
+			if not ESP.Highlight or ESP.Highlight.Parent ~= Record.Character then
+				if ESP.Highlight then
+					ESP.Highlight:Destroy()
+				end
+				local Highlight = Instance.new("Highlight")
+				Highlight.Name = "NeutralPlayerHighlight"
+				Highlight.Adornee = Record.Character
+				Highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+				Highlight.FillColor = Color3.fromRGB(54, 211, 219)
+				Highlight.OutlineColor = Color3.fromRGB(235, 245, 255)
+				Highlight.FillTransparency = 0.75
+				Highlight.OutlineTransparency = 0.15
+				Highlight.Parent = Record.Character
+				ESP.Highlight = Highlight
+			end
+			ESP.Highlight.Enabled = true
+		end
+		if not Config.HealthBars then
+			continue
+		end
+		local Health = Record.Humanoid.Health
+		local Maximum = Record.Humanoid.MaxHealth
+		local X, Top, Bottom = GetScreenBounds(Record, Camera)
+		if not X or Maximum <= 0 or Maximum ~= Maximum or Maximum == math.huge or Health ~= Health then
+			if ESP.Background then
+				ESP.Background.Visible = false
+				ESP.Fill.Visible = false
+			end
+			continue
+		end
+		if not ESP.Background then
+			ESP.Background = Drawing.new("Square")
+			ESP.Background.Filled = true
+			ESP.Background.Color = Color3.new(0, 0, 0)
+			ESP.Background.Transparency = 0.65
+			ESP.Background.ZIndex = 1
+			ESP.Fill = Drawing.new("Square")
+			ESP.Fill.Filled = true
+			ESP.Fill.Transparency = 0.9
+			ESP.Fill.ZIndex = 2
+		end
+		local Ratio = math.clamp(Health / Maximum, 0, 1)
+		local Height = Bottom - Top
+		local Filled = math.clamp((Height - 2) * Ratio, 0, Height - 2)
+		ESP.Background.Position = Vector2.new(X, Top)
+		ESP.Background.Size = Vector2.new(5, Height)
+		ESP.Background.Visible = true
+		ESP.Fill.Position = Vector2.new(X + 1, Bottom - 1 - Filled)
+		ESP.Fill.Size = Vector2.new(3, Filled)
+		ESP.Fill.Color = Color3.fromHSV(Ratio / 3, 1, 1)
+		ESP.Fill.Visible = Filled > 0
+	end
 end
 
 local function LockHeld()
@@ -344,6 +518,7 @@ local function Search()
 end
 
 local function WatchCharacter(Record, Character)
+	RemoveESP(Record)
 	for _, Connection in Record.CharacterConnections do
 		Connection:Disconnect()
 	end
@@ -392,8 +567,11 @@ local function WatchCharacter(Record, Character)
 			end
 			Record.Humanoid = Humanoid
 			Record.HealthConnection = Humanoid and Humanoid.HealthChanged:Connect(function(Health)
-				if Health <= 0 and State.Target and State.Target.Record == Record then
-					ClearTarget()
+				if Health <= 0 then
+					HideESP(Record)
+					if State.Target and State.Target.Record == Record then
+						ClearTarget()
+					end
 				end
 			end)
 		end
@@ -510,6 +688,7 @@ local Success, Failure = xpcall(function()
 	local Aim = Window:Tab("Aim")
 	local Tuning = Window:Tab("Tuning")
 	local Visuals = Window:Tab("Visuals")
+	local ESP = Window:Tab("ESP")
 	local function Changed()
 		State.Dirty = true
 		if not Config.Enabled then
@@ -556,6 +735,9 @@ local Success, Failure = xpcall(function()
 		Controls[Entry[2]] = Visuals:Toggle(Entry[1], {location = Config, flag = Entry[2], default = Config[Entry[2]]}, Changed)
 	end
 	Visuals:Button("Unload", State.Unload)
+	ESP:Section("Player ESP")
+	Controls.Highlights = ESP:Toggle("Player highlights", {location = Config, flag = "Highlights", default = Config.Highlights}, Changed)
+	Controls.HealthBars = ESP:Toggle("Health bars", {location = Config, flag = "HealthBars", default = Config.HealthBars}, Changed)
 	OpenButton = Library:Create("TextButton", {Name = "Launcher", Parent = Gui, Text = "Aim", Size = UDim2.fromOffset(48, 32), Position = UDim2.new(1, -12, 0, 12), AnchorPoint = Vector2.new(1, 0), BackgroundColor3 = Library.Options.btncolor, TextColor3 = Library.Options.textcolor, Font = Library.Options.font, TextSize = Library.Options.fontsize})
 	State.Connections[#State.Connections + 1] = OpenButton.Activated:Connect(function()
 		State.UiUntil = os.clock() + 0.15
@@ -708,19 +890,16 @@ local Success, Failure = xpcall(function()
 			ReleaseTool()
 		end
 		local Target, Point, Distance, Screen = ValidateTarget(State.Mouse)
-		if not Camera or not Alive or not Target then
-			ReleaseTool()
-			return
-		end
-		local Active = State.InputAllowed and LockHeld() and os.clock() - Target.CheckedAt < 0.12
+		local Active = Target and State.InputAllowed and LockHeld() and os.clock() - Target.CheckedAt < 0.12
 		if Active and Config.Method ~= "Silent" then
 			local Alpha = 1 - (1 - Config.Smoothing) ^ (DeltaTime * 60)
 			Camera.CFrame = Camera.CFrame:Lerp(CFrame.lookAt(Camera.CFrame.Position, Point), Alpha)
 			Target, Point, Distance, Screen = ValidateTarget(State.Mouse)
-			if not Target then
-				ReleaseTool()
-				return
-			end
+		end
+		UpdateESP(Camera)
+		if not Camera or not Alive or not Target then
+			ReleaseTool()
+			return
 		end
 		if Config.ShowLine and Distance <= Config.Fov * Config.Fov then
 			Line.From = State.Mouse
