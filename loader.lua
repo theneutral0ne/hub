@@ -11,8 +11,7 @@ local Games = {
 
 local Route = Games[game.GameId]
 if not Route then
-	warn("[Hub] Unsupported game: " .. tostring(game.GameId))
-	return
+	Route = {Path = "universal.lua"}
 end
 if Route.Places and not Route.Places[game.PlaceId] then
 	warn("[Hub] Join the main gameplay place to load " .. Route.Path)

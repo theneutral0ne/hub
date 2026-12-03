@@ -9,3 +9,4 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/theneutral0ne/hub/mai
 ## Supported games
 
 - Beyond Nen
+- Universal aim automatically loads in other games.
