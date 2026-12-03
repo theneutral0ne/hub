@@ -13,7 +13,7 @@ if Previous then
 	Previous:Destroy()
 end
 local Suite = {
-	Version = "2026-12-03.5",
+	Version = "2026-12-04.1",
 	Flags = {},
 	Settings = {Fov = 180, HeadChance = 40, HitChance = 100, HipAccuracy = true, AimRange = 1000, PlayersRange = 1500, DinosRange = 1500, ResourcesRange = 600, LootRange = 800, IgnoreTribe = true, AimPlayers = true, AimWild = true, AimTames = false, TameRange = 100, Seed = "Any compatible seed"},
 	Connections = {}, Hooks = {}, Orders = {}, Predictions = {}, ShotCounts = {HipSent = 0, AdsSent = 0, HipRedirected = 0, AdsRedirected = 0, AimedHip = 0, BolaSent = 0, BolaRedirected = 0}, Entries = {}, Creatures = {}, PendingModels = {}, Virtual = {}, Native = {}, Controls = {}, Labels = {}, Failures = {}, Cooldowns = {}, ResourceTypes = {},
@@ -441,8 +441,9 @@ function Suite.Intercept(Self, Origin, Point, Velocity, Speed, Gravity, Drag, Li
 	end
 	local PreviousTime = 0.001
 	local Maximum = math.min(Lifetime or 8, 12)
+	if Maximum <= PreviousTime then return end
 	for Index = 1, 80 do
-		local Time = 0.001 + Maximum * (Index / 80) ^ 1.5
+		local Time = 0.001 + (Maximum - 0.001) * (Index / 80) ^ 1.5
 		if Required(Time).Magnitude <= Speed then
 			local Low, High = PreviousTime, Time
 			for _ = 1, 20 do
@@ -453,6 +454,27 @@ function Suite.Intercept(Self, Origin, Point, Velocity, Speed, Gravity, Drag, Li
 		end
 		PreviousTime = Time
 	end
+end
+
+function Suite.TargetVelocity(Self, Entry)
+	if Entry.Kind ~= "Players" then return Entry.Velocity or Vector3.zero, "sampled" end
+	local Part = Entry.Model:FindFirstChild("HumanoidRootPart") or Self:Main(Entry)
+	if not Part then return Vector3.zero, "unloaded" end
+	local Now = os.clock()
+	if Entry.MotionPart ~= Part then
+		Entry.MotionPart, Entry.MotionPoint, Entry.MotionAt, Entry.MotionVelocity = Part, Part.Position, Now, Vector3.zero
+	else
+		local Dt = Now - Entry.MotionAt
+		if Dt >= 1 / 120 then
+			local Delta = Part.Position - Entry.MotionPoint
+			local Velocity = Delta / Dt
+			Entry.MotionVelocity = Dt <= 0.25 and Delta.Magnitude < 40 and Velocity.Magnitude <= 250 and Velocity or Vector3.zero
+			Entry.MotionPoint, Entry.MotionAt = Part.Position, Now
+		end
+	end
+	local Velocity = Part.AssemblyLinearVelocity
+	if not Part.Anchored and typeof(Velocity) == "Vector3" and Velocity.Magnitude >= 0.1 and Velocity.Magnitude <= 250 then return Velocity, "assembly" end
+	return Entry.MotionVelocity, "position"
 end
 
 function Suite.AimCandidates(Self, Origin)
@@ -497,6 +519,7 @@ function Suite.ShotSolution(Self, Origin, Definition, Charge, Shot, Delay)
 	local Drag = Self.Native.RangedDefs.drag()
 	for _, Entry in Self:AimCandidates(Origin) do
 		if IsBola and not Self:BolaTarget(Entry) then continue end
+		local Velocity, VelocitySource = Self:TargetVelocity(Entry)
 		local Heads, Bodies = Self:TargetPoints(Entry)
 		local Points = {}
 		if HeadFirst then for _, Point in Heads do table.insert(Points, Point) end end
@@ -510,19 +533,21 @@ function Suite.ShotSolution(Self, Origin, Definition, Charge, Shot, Delay)
 			if Definition.hitscan then
 				Direction, Flight = (Point - Origin).Unit, 0
 			else
-				Direction, Flight = Self:Intercept(Origin, Point + (Entry.Velocity or Vector3.zero) * (Delay or 0), Entry.Velocity or Vector3.zero, Speed, Gravity, Drag, Definition.lifetime)
+				Direction, Flight = Self:Intercept(Origin, Point + Velocity * (Delay or 0), Velocity, Speed, Gravity, Drag, Definition.lifetime)
 			end
-			if not Direction or Flight * Speed > (Definition.maxRange or 2000) * 2 then continue end
+			if not Direction then continue end
+			local Impact = Point + Velocity * (Flight + (Delay or 0))
+			if (Impact - Origin).Magnitude > (Definition.maxRange or 2000) then continue end
 			local Clear = true
 			if Flight > 0 then
 				local Previous = Origin
 				for Index = 1, 12 do
 					local Position = Self.Native.Projectile.position(Origin, Direction * Speed, Gravity, Drag, Flight * Index / 12)
-					if not Self:Visible(Entry, Previous, Position) then Clear = false; break end
+					if (Position - Origin).Magnitude > (Definition.maxRange or 2000) or not Self:Visible(Entry, Previous, Position) then Clear = false; break end
 					Previous = Position
 				end
 			end
-			if Clear then return {Entry = Entry, Origin = Origin, Direction = Direction, Point = Point + (Entry.Velocity or Vector3.zero) * (Flight + (Delay or 0)), Speed = Speed, Flight = Flight, Bola = IsBola, Until = os.clock() + (IsBola and (Delay or 0) + 0.35 or 0.15)} end
+			if Clear then return {Entry = Entry, Origin = Origin, Direction = Direction, Point = Impact, Velocity = Velocity, VelocitySource = VelocitySource, Speed = Speed, Flight = Flight, Bola = IsBola, Until = os.clock() + (IsBola and (Delay or 0) + 0.35 or 0.15)} end
 		end
 	end
 end
@@ -551,13 +576,14 @@ function Suite.Redirect(Self, Name, Args)
 	end
 	local Hip = Name == "FireGun" and Args[8] == false
 	local Solution = Self:ShotSolution(Origin, Profile, Charge, true, Delay)
-	Self.LastShot = {Mode = Name == "Throw" and "Bola" or Name == "FireGun" and (Hip and "Hip-fire" or "ADS") or "Bow", Redirected = Solution ~= nil, Charge = Charge}
+	Self.LastShot = {Weapon = Profile.item, Mode = Name == "Throw" and "Bola" or Name == "FireGun" and (Hip and "Hip-fire" or "ADS") or "Bow", Redirected = Solution ~= nil, Charge = Charge}
 	if not Solution then Self.CombatStatus = "Native shot retained: no eligible trajectory or hit-chance miss"; return end
+	local LaunchRay = Self.Native.RangedDefs.naturalFlight(Profile) or Solution.Bola and Self.Native.Balance.Combat.Ranged.Bola.CrosshairLine == true
 	Args[Start + 3], Args[Start + 4], Args[Start + 5] = Solution.Direction.X, Solution.Direction.Y, Solution.Direction.Z
 	if Args.n >= CameraIndex + 5 and type(Args[CameraIndex]) == "number" and type(Args[CameraIndex + 1]) == "number" and type(Args[CameraIndex + 2]) == "number" then
 		local CameraPosition = Vector3.new(Args[CameraIndex], Args[CameraIndex + 1], Args[CameraIndex + 2])
 		local AimPoint = Solution.Point
-		if Solution.Bola and Self.Native.Balance.Combat.Ranged.Bola.CrosshairLine == true then AimPoint = Origin + Solution.Direction * (Solution.Point - Origin).Magnitude end
+		if LaunchRay then AimPoint = Origin + Solution.Direction * (Solution.Point - Origin).Magnitude end
 		local Delta = AimPoint - CameraPosition
 		if Delta.Magnitude > 0.001 then
 			local CameraDirection = Delta.Unit
@@ -579,6 +605,12 @@ function Suite.Redirect(Self, Name, Args)
 	if Name == "FireGun" then Self.ShotCounts[Hip and "HipRedirected" or "AdsRedirected"] += 1 elseif Name == "Throw" then Self.ShotCounts.BolaRedirected += 1 end
 	Self.LastShot.Spread = Solution.Spread
 	Self.LastShot.Flight = Solution.Flight
+	Self.LastShot.Target = Solution.Entry.Id
+	Self.LastShot.Kind = Solution.Entry.Kind
+	Self.LastShot.Speed = Solution.Speed
+	Self.LastShot.Velocity = {Solution.Velocity.X, Solution.Velocity.Y, Solution.Velocity.Z}
+	Self.LastShot.VelocitySource = Solution.VelocitySource
+	Self.LastShot.LaunchRay = LaunchRay == true
 	Self.CombatStatus = "Silent " .. Self.LastShot.Mode .. " → " .. Solution.Entry.Model.Name
 end
 
@@ -873,7 +905,7 @@ function Suite.Step(Self)
 	end
 	for _, Entry in Self.Entries do
 		local Part = Entry.Model.Parent and Self:Main(Entry)
-		if Part and (Entry.Kind == "Players" or Entry.Kind == "Dinos") then
+		if Part and Entry.Kind == "Dinos" then
 			local Delta = Entry.LastPoint and Part.Position - Entry.LastPoint
 			local Dt = Entry.LastAt and Now - Entry.LastAt
 			if Delta and Dt and Dt > 0 and Delta.Magnitude < 40 then
@@ -1385,7 +1417,16 @@ local NextRender, NextUi = 0, 0
 table.insert(Suite.Connections, RunService.RenderStepped:Connect(function()
 	if Suite.Dead or not Suite.Ready or os.clock() < NextRender then return end
 	NextRender = os.clock() + 1 / 30
-	local Success, Failure = pcall(Suite.Render, Suite)
+	local Success, Failure = pcall(function()
+		if Suite.Flags.Silent and Suite.Settings.AimPlayers then
+			for _, Entry in Suite.Entries do
+				if Entry.Kind == "Players" and Entry.Model.Parent then
+					Suite:TargetVelocity(Entry)
+				end
+			end
+		end
+		Suite:Render()
+	end)
 	if not Success then Suite.Failures.Render = tostring(Failure) end
 end))
 table.insert(Suite.Connections, RunService.Heartbeat:Connect(function()
