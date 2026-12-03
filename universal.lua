@@ -14,13 +14,17 @@ end
 local Environment = getgenv and getgenv() or _G
 local Slot = Environment.UniversalAimRuntime
 
-if not Slot then
-	Slot = {}
-	Environment.UniversalAimRuntime = Slot
+if Slot and Slot.Current then
+	Slot.Current.Unload()
 end
 
-if Slot.Current then
-	Slot.Current.Unload()
+if not Slot or Slot.HookVersion ~= 2 then
+	local WallySource = Slot and Slot.WallySource
+	if Slot then
+		Slot.Current = nil
+	end
+	Slot = {HookVersion = 2, WallySource = WallySource}
+	Environment.UniversalAimRuntime = Slot
 end
 
 assert(Drawing and Drawing.new, "This script requires Drawing support")
@@ -338,16 +342,16 @@ local function UpdateESP(Camera)
 end
 
 local function LockHeld()
-	return Config.Activation == "Always" or Config.Activation == "E" and UserInputService:IsKeyDown(Enum.KeyCode.E) or Config.Activation == "RMB" and UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton2)
+	return Config.Activation == "Always" or Config.Activation == "E" and UserInputService.IsKeyDown(UserInputService, Enum.KeyCode.E) or Config.Activation == "RMB" and UserInputService.IsMouseButtonPressed(UserInputService, Enum.UserInputType.MouseButton2)
 end
 
 local function ProjectPoint(Point, MousePosition)
-	local Screen, OnScreen = State.Camera:WorldToViewportPoint(Point)
+	local Screen, OnScreen = State.Camera.WorldToViewportPoint(State.Camera, Point)
 	if not OnScreen or Screen.Z <= 0 then
 		return nil
 	end
 	local Offset = Vector2.new(Screen.X, Screen.Y) - (MousePosition or State.Mouse)
-	local Distance = Offset:Dot(Offset)
+	local Distance = Offset.Dot(Offset, Offset)
 	if Distance > Config.Fov * Config.Fov then
 		return nil
 	end
@@ -363,7 +367,7 @@ ValidateTarget = function(MousePosition)
 		ClearTarget()
 		return nil
 	end
-	local Point = Target.Part.CFrame:PointToWorldSpace(Target.Point)
+	local Point = Target.Part.CFrame.PointToWorldSpace(Target.Part.CFrame, Target.Point)
 	local Distance, Screen = ProjectPoint(Point, MousePosition)
 	if not Distance or (Point - State.Camera.CFrame.Position).Magnitude > Config.Distance then
 		ClearTarget()
@@ -378,7 +382,7 @@ local function IsClear(Origin, Point, Character, Params)
 		return false
 	end
 	local Result = Raycast(workspace, Origin, Direction + Direction.Unit * 0.05, Params or Query)
-	return Result == nil or Result.Instance:IsDescendantOf(Character)
+	return Result == nil or Result.Instance.IsDescendantOf(Result.Instance, Character)
 end
 
 local function IsBetter(Candidate, Current, Margin)
@@ -955,33 +959,36 @@ local function FiniteVector(Value)
 end
 
 function State.Redirect(Method, Origin, Direction, Params)
-	if not State.Running or not Config.Enabled or not State.Camera or not State.InputAllowed or Config.Method == "Camera" or not LockHeld() or Config.HitChance <= 0 then
+	if not State.Running or not State.Target or not Config.Enabled or not State.Camera or not State.InputAllowed or Config.Method == "Camera" or Config.HitChance <= 0 then
 		return nil
 	end
 	if not FiniteVector(Origin) or not FiniteVector(Direction) then
 		return nil
 	end
 	local Length = Direction.Magnitude
+	if Length < 20 or not LockHeld() then
+		return nil
+	end
 	local LocalRecord = State.Records[LocalPlayer]
 	if not LocalRecord or LocalRecord.Character ~= LocalPlayer.Character or not LocalRecord.Humanoid or LocalRecord.Humanoid.Health <= 0 then
 		return nil
 	end
-	local MousePosition = UserInputService:GetMouseLocation()
+	local MousePosition = UserInputService.GetMouseLocation(UserInputService)
 	local Target, Point = ValidateTarget(MousePosition)
 	if not Target or os.clock() - Target.CheckedAt > 0.12 then
 		return nil
 	end
 	local NearCamera = (Origin - State.Camera.CFrame.Position).Magnitude <= 16
 	local NearCharacter = LocalRecord.Root and (Origin - LocalRecord.Root.Position).Magnitude <= 12
-	local MouseDirection = State.Camera:ViewportPointToRay(MousePosition.X, MousePosition.Y).Direction
-	if Length < 20 or not NearCamera and not NearCharacter or Direction.Unit:Dot(MouseDirection) < 0.85 then
+	local MouseDirection = State.Camera.ViewportPointToRay(State.Camera, MousePosition.X, MousePosition.Y).Direction
+	if not NearCamera and not NearCharacter or Direction.Dot(Direction, MouseDirection) / Length < 0.85 then
 		return nil
 	end
 	local Delta = Point - Origin
 	if Delta.Magnitude <= 0.001 or Delta.Magnitude > Length or Delta.Magnitude > Config.Distance then
 		return nil
 	end
-	if Config.HitChance < 100 and Randomizer:NextNumber(0, 100) >= Config.HitChance then
+	if Config.HitChance < 100 and Randomizer.NextNumber(Randomizer, 0, 100) >= Config.HitChance then
 		return nil
 	end
 	if Config.VisibleCheck then
@@ -990,7 +997,7 @@ function State.Redirect(Method, Origin, Direction, Params)
 				return nil
 			end
 			local Result = Raycast(workspace, Origin, Delta + Delta.Unit * 0.05, Params)
-			if not Result or not Result.Instance:IsDescendantOf(Target.Record.Character) then
+			if not Result or not Result.Instance.IsDescendantOf(Result.Instance, Target.Record.Character) then
 				return nil
 			end
 		end
@@ -1001,18 +1008,32 @@ end
 if not Slot.HookInstalled and hookmetamethod and getnamecallmethod then
 	local Previous
 	local CheckCaller = checkcaller
-	local Legacy = {
+	local GetMethod = getnamecallmethod
+	local SetMethod = setnamecallmethod
+	local Native = {
+		Raycast = Raycast,
 		FindPartOnRay = workspace.FindPartOnRay,
 		FindPartOnRayWithIgnoreList = workspace.FindPartOnRayWithIgnoreList,
 		FindPartOnRayWithWhitelist = workspace.FindPartOnRayWithWhitelist,
 	}
+	local function Forward(Method, Self, ...)
+		if GetMethod() ~= Method then
+			if SetMethod then
+				pcall(SetMethod, Method)
+			end
+			if GetMethod() ~= Method then
+				return Native[Method](Self, ...)
+			end
+		end
+		return Previous(Self, ...)
+	end
 	local Callback = function(Self, ...)
+		local Method = GetMethod()
 		local Current = Slot.Current
 		if not Current or not Current.Running or Self ~= workspace or CheckCaller and CheckCaller() then
 			return Previous(Self, ...)
 		end
-		local Method = getnamecallmethod()
-		if Method ~= "Raycast" and Method ~= "FindPartOnRay" and Method ~= "FindPartOnRayWithIgnoreList" and Method ~= "FindPartOnRayWithWhitelist" then
+		if not Native[Method] then
 			return Previous(Self, ...)
 		end
 		local Origin, Direction, Params = ...
@@ -1023,12 +1044,16 @@ if not Slot.HookInstalled and hookmetamethod and getnamecallmethod then
 			Params = Direction
 			Origin, Direction = Origin.Origin, Origin.Direction
 		end
-		local Redirect, Character, Distance, CheckVisibility
-		if Current.Redirect then
-			Redirect, Character, Distance, CheckVisibility = Current.Redirect(Method, Origin, Direction, Params)
-		end
-		if not Redirect then
+		if not Current.Redirect then
 			return Previous(Self, ...)
+		end
+		local Valid, Redirect, Character, Distance, CheckVisibility = pcall(Current.Redirect, Method, Origin, Direction, Params)
+		if not Valid or not Redirect then
+			if not Valid and not Current.HookError then
+				Current.HookError = tostring(Redirect)
+				warn("Silent aim ray skipped: " .. Current.HookError)
+			end
+			return Forward(Method, Self, ...)
 		end
 		local Args = table.pack(...)
 		if Method == "Raycast" then
@@ -1036,14 +1061,14 @@ if not Slot.HookInstalled and hookmetamethod and getnamecallmethod then
 		else
 			if CheckVisibility then
 				Args[1] = Ray.new(Origin, Redirect.Unit * (Distance + 0.05))
-				local Valid, Part = pcall(Legacy[Method], workspace, table.unpack(Args, 1, Args.n))
-				if not Valid or not Part or not Part:IsDescendantOf(Character) then
-					return Previous(Self, ...)
+				local Found, Part = pcall(Native[Method], workspace, table.unpack(Args, 1, Args.n))
+				if not Found or not Part or not Part.IsDescendantOf(Part, Character) then
+					return Forward(Method, Self, ...)
 				end
 			end
 			Args[1] = Ray.new(Origin, Redirect)
 		end
-		return Previous(Self, table.unpack(Args, 1, Args.n))
+		return Forward(Method, Self, table.unpack(Args, 1, Args.n))
 	end
 	local Installed, Result = pcall(hookmetamethod, game, "__namecall", newcclosure and newcclosure(Callback) or Callback)
 	if Installed and type(Result) == "function" then
