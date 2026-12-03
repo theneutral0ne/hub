@@ -31,14 +31,14 @@ assert(Drawing and Drawing.new, "This script requires Drawing support")
 
 local Config = {
 	Enabled = true,
-	Method = "Silent",
+	Method = "Both",
 	Activation = "RMB",
 	Fov = 300,
 	Distance = 5000,
 	Smoothing = 0.2,
 	HitChance = 100,
 	HeadPriority = false,
-	AutoFire = true,
+	AutoFire = false,
 	VisibleCheck = true,
 	Sectioning = false,
 	TeamCheck = true,
@@ -649,7 +649,7 @@ local function IsOverUi(MousePosition)
 end
 
 local Success, Failure = xpcall(function()
-	local Revision = "5138094a8dbad299173cb6421ed0c7dbb0f0eb7a"
+	local Revision = "13478bf71efbed7c2286ba7e1bb65a24163e2ea3"
 	local Source = Slot.WallyRevision == Revision and Slot.WallySource
 	if type(Source) ~= "string" then
 		local Parts = {}
@@ -704,7 +704,7 @@ local Success, Failure = xpcall(function()
 	end
 	Aim:Section("Aim")
 	Controls.Enabled = Aim:Toggle("Enabled", {location = Config, flag = "Enabled", default = Config.Enabled}, Changed)
-	Controls.Method = Aim:Dropdown("Method", {location = Config, flag = "Method", list = {"Silent", "Camera", "Both"}}, Changed)
+	Controls.Method = Aim:Dropdown("Method", {location = Config, flag = "Method", list = {"Both", "Silent", "Camera"}}, Changed)
 	Controls.Activation = Aim:Dropdown("Activation", {location = Config, flag = "Activation", list = {"RMB", "E", "Always"}}, Changed)
 	Aim:Section("Targeting")
 	for _, Entry in {{"Head priority", "HeadPriority"}, {"Visibility check", "VisibleCheck"}, {"Sticky target", "Sticky"}} do
