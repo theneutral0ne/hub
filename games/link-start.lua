@@ -11,7 +11,7 @@ local Player = Players.LocalPlayer
 local Previous = Environment.LinkStartSuite
 if Previous then Previous:Destroy() end
 local Suite = {
-	Version = "2026-12-07.2", Flags = {}, Native = {}, Remotes = {}, Bindings = {}, Controllers = {}, Connections = {}, Hooks = {}, Controls = {}, Labels = {}, Nodes = {}, Npcs = {}, Stations = {}, Routes = {}, RecipeChoices = {}, QuestChoices = {}, Failures = {}, Backoff = {}, Threats = {}, Visuals = {}, Counts = {Attacks = 0, Strikes = 0, Gathered = 0, Caught = 0, Crafted = 0, Redirected = 0},
+	Version = "2026-12-07.3", Flags = {}, Native = {}, Remotes = {}, Bindings = {}, Controllers = {}, Connections = {}, Hooks = {}, Controls = {}, Labels = {}, Nodes = {}, Npcs = {}, Stations = {}, Routes = {}, RecipeChoices = {}, QuestChoices = {}, Failures = {}, Backoff = {}, Threats = {}, Visuals = {}, Counts = {Attacks = 0, Strikes = 0, Gathered = 0, Caught = 0, Crafted = 0, Redirected = 0},
 	Settings = {Quest = "Automatic", BossQuests = false, Resources = {}, CraftSkill = "Smithing", Recipe = "Select a recipe", Batch = 1, Fov = 180, HeadChance = 40, HitChance = 100, AimRange = 300, AimPlayers = false, AimMobs = true, IgnoreParty = true, EspRange = 600, RepairAt = 20, HealAt = 35, TravelRange = 1500, TravelSpeed = 20, AutoFuel = true},
 	Status = "Loading native systems", CombatStatus = "Combat off", WorkStatus = "Work off", DiscoveryStatus = "Waiting for controllers", Dead = false,
 	SettingsFile = "link-start-settings-" .. game.PlaceId .. "-" .. Player.UserId .. ".json", RoutesFile = "link-start-routes-" .. game.PlaceId .. ".json"
@@ -50,13 +50,41 @@ function Suite.CanAct(Self)
 	return Character ~= nil and Player:GetAttribute("InWorld") == true and Player:GetAttribute("DataStatus") ~= "Loading" and Player:GetAttribute("Creating") ~= true and Player:GetAttribute("IntroPlaying") ~= true and Player:GetAttribute("Riding") == nil and not Self.Dead
 end
 
-function Suite.StopTravel(Self)
+function Suite.GroundAt(Self, Point)
+	local Floor = workspace:FindFirstChild("Floor" .. Self.Native.Floor.here() .. "Parts")
+	local Ground = Floor and Floor:FindFirstChild("Ground")
+	local Terrain = workspace:FindFirstChildOfClass("Terrain")
+	if not Ground and not Terrain then return end
+	if not Self.GroundParams or Self.GroundRoot ~= Ground or Self.GroundTerrain ~= Terrain then
+		Self.GroundRoot, Self.GroundTerrain = Ground, Terrain
+		Self.GroundParams = RaycastParams.new()
+		Self.GroundParams.FilterType = Enum.RaycastFilterType.Include
+		Self.GroundParams.FilterDescendantsInstances = Ground and Terrain and {Ground, Terrain} or {Ground or Terrain}
+		Self.GroundParams.IgnoreWater = true
+		Self.GroundParams.RespectCanCollide = true
+	end
+	local Hit = workspace:Raycast(Point + Vector3.new(0, 512, 0), Vector3.new(0, -2048, 0), Self.GroundParams)
+	return Hit and Hit.Position.Y
+end
+
+function Suite.StopTravel(Self, AtGoal)
 	local Nav = Self.Nav
 	Self.Nav = nil
 	if not Nav then return end
 	if Nav.Step then Nav.Step:Disconnect() end
 	if Nav.Added then Nav.Added:Disconnect() end
 	if Nav.Tween then Nav.Tween:Cancel() end
+	if Nav.Underground and not AtGoal and Nav.Root.Parent and Player.Character == Nav.Character and Nav.Humanoid.Health > 0 then
+		local Point = Nav.Root.Position
+		local Ground = Self:GroundAt(Point)
+		if Ground then
+			local Clearance = Nav.Humanoid.HipHeight + Nav.Root.Size.Y / 2
+			if Nav.Humanoid.RigType == Enum.HumanoidRigType.R6 then local Leg = Nav.Character:FindFirstChild("Left Leg"); Clearance += Leg and Leg.Size.Y or 2 end
+			if Point.Y < Ground + Clearance - 0.1 then Nav.Root.CFrame = CFrame.new(Point.X, Ground + Clearance + 0.25, Point.Z) * Nav.Root.CFrame.Rotation end
+		elseif Point.Y < Nav.Start.Position.Y - 0.1 then
+			Nav.Root.CFrame = Nav.Start
+		end
+	end
 	if Nav.Velocity then Nav.Velocity:Destroy() end
 	if Nav.Gyro then Nav.Gyro:Destroy() end
 	for Part, Collidable in Nav.Collisions do if Part.Parent then Part.CanCollide = Collidable end end
@@ -123,13 +151,13 @@ function Suite.Travel(Self, Goal, Radius)
 	if not Root then return false end
 	local Now = os.clock()
 	local Distance = (Root.Position - Goal).Magnitude
-	if Distance <= Radius then Self:StopTravel(); return true end
+	if Distance <= Radius and math.abs(Root.Position.Y - Goal.Y) <= math.min(Radius, 0.75) then Self:StopTravel(true); return true end
 	if Self.BlockOwned or Self.HeldSkill and Now < Self.HeldSkill.Until or Root.Anchored then Self:StopTravel(); return false end
 	local Nav = Self.Nav
 	if Nav and (Nav.Root ~= Root or Nav.Owner ~= Self.Activity) then Self:StopTravel(); Nav = nil end
 	if not Nav then
 		Self:StopTravel()
-		Nav = {Root = Root, Humanoid = Humanoid, Owner = Self.Activity, Goal = Goal, Rotation = Root.CFrame.Rotation, PlatformStand = Humanoid.PlatformStand, AutoRotate = Humanoid.AutoRotate, Collisions = {}, LastProgress = Now, Distance = Distance}
+		Nav = {Character = Character, Root = Root, Humanoid = Humanoid, Owner = Self.Activity, Goal = Goal, Start = Root.CFrame, Rotation = Root.CFrame.Rotation, PlatformStand = Humanoid.PlatformStand, AutoRotate = Humanoid.AutoRotate, Collisions = {}, LastProgress = Now}
 		Self.Nav = Nav
 		Humanoid:Move(Vector3.zero)
 		Humanoid.PlatformStand, Humanoid.AutoRotate = true, false
@@ -158,16 +186,43 @@ function Suite.Travel(Self, Goal, Radius)
 		end)
 	end
 	local Speed = Self.Settings.TravelSpeed
-	if not Nav.Tween or Nav.Speed ~= Speed or (Nav.Goal - Goal).Magnitude > 1.5 and Now >= (Nav.RetargetAt or 0) then
+	local Flat = (Goal - Root.Position) * Vector3.new(1, 0, 1)
+	local Approach = math.max(Radius, 6)
+	if (Nav.Goal - Goal).Magnitude > math.min(1.5, Radius / 2) and Now >= (Nav.RetargetAt or 0) then
+		Nav.Goal, Nav.RetargetAt = Goal, Now + 0.35
+		if Nav.Phase == "Approach" and Flat.Magnitude <= Approach + 4 then Nav.Point = Goal else Nav.Phase, Nav.Point = nil, nil end
+	end
+	if Nav.Point and (Root.Position - Nav.Point).Magnitude <= 0.35 then
+		if Nav.Phase == "Descend" then Nav.Phase, Nav.Point = "Cross", Nav.Leg
+		elseif Nav.Phase == "Cross" then Nav.Phase, Nav.Point = nil, nil end
+	end
+	if not Nav.Phase then
+		if Flat.Magnitude <= Approach then
+			Nav.Phase, Nav.Point = "Approach", Nav.Goal
+		else
+			local End = Root.Position + Flat.Unit * math.min(40, Flat.Magnitude - Approach / 2)
+			local Height = math.min(Nav.Start.Position.Y, Nav.Goal.Y) - 12
+			if Nav.Underground then Height = math.min(Height, Root.Position.Y) end
+			for Index = 0, 4 do
+				local Ground = Self:GroundAt(Root.Position:Lerp(End, Index / 4))
+				if Ground then Height = math.min(Height, Ground - 12) end
+			end
+			local Void = workspace.FallenPartsDestroyHeight
+			if type(Void) == "number" and Height <= Void + 12 then Self:FinishWork("No underground clearance above the void; retrying later"); Self.NextWork = Now + 5; return false, "blocked" end
+			Nav.Underground, Nav.Leg = true, Vector3.new(End.X, Height, End.Z)
+			if Root.Position.Y > Height + 0.35 then Nav.Phase, Nav.Point = "Descend", Vector3.new(Root.Position.X, Height, Root.Position.Z) else Nav.Phase, Nav.Point = "Cross", Nav.Leg end
+		end
+	end
+	local Remaining = (Nav.Point - Root.Position).Magnitude
+	if not Nav.TweenPoint or (Nav.TweenPoint - Nav.Point).Magnitude > 0.1 then Nav.PointDistance, Nav.LastProgress = Remaining, Now end
+	if not Nav.Tween or Nav.Speed ~= Speed or not Nav.TweenPoint or (Nav.TweenPoint - Nav.Point).Magnitude > 0.1 then
 		if Nav.Tween then Nav.Tween:Cancel() end
-		if (Nav.Goal - Goal).Magnitude > 1.5 then Nav.Distance, Nav.LastProgress = Distance, Now end
-		Nav.Goal, Nav.Speed, Nav.RetargetAt = Goal, Speed, Now + 0.35
-		local Destination = Goal - (Goal - Root.Position).Unit * Radius * 0.5
-		Nav.Tween = TweenService:Create(Root, TweenInfo.new((Destination - Root.Position).Magnitude / Speed, Enum.EasingStyle.Linear), {CFrame = CFrame.new(Destination) * Nav.Rotation})
+		Nav.TweenPoint, Nav.Speed = Nav.Point, Speed
+		Nav.Tween = TweenService:Create(Root, TweenInfo.new(math.max(Remaining / Speed, 0.01), Enum.EasingStyle.Linear), {CFrame = CFrame.new(Nav.Point) * Nav.Rotation})
 		Nav.Tween:Play()
 	end
-	if Distance < Nav.Distance - 1 then Nav.Distance, Nav.LastProgress = Distance, Now end
-	if Self.Activity then Self.Activity.Deadline = math.max(Self.Activity.Deadline, Now + Distance / Speed + 30) end
+	if Remaining < Nav.PointDistance - 0.5 then Nav.PointDistance, Nav.LastProgress = Remaining, Now end
+	if Self.Activity then Self.Activity.Deadline = math.max(Self.Activity.Deadline, Now + (Remaining + Flat.Magnitude + math.abs(Root.Position.Y - Goal.Y)) / Speed + 30) end
 	if Now - Nav.LastProgress > 8 then Self:FinishWork("Tween travel stalled; retrying shortly"); Self.NextWork = Now + 5; return false, "blocked" end
 	return false
 end
@@ -1575,10 +1630,8 @@ function Suite.GatherWork(Self, Activity)
 	local Direction = Vector3.new(Root.Position.X - Route.Point.X, 0, Root.Position.Z - Route.Point.Z)
 	if Direction.Magnitude < 0.01 then Direction = Vector3.new(0, 0, 1) end
 	local Goal = Route.Point + Direction.Unit * math.max(Reach - 1, 1) + Vector3.new(0, 3, 0)
-	if Vector2.new(Root.Position.X - Route.Point.X, Root.Position.Z - Route.Point.Z).Magnitude > Reach or math.abs(Root.Position.Y - Route.Point.Y) > 14 then
-		Self:Travel(Goal, 2.5)
-		Self.WorkStatus = "Travelling to " .. Route.Id
-		return
+	if Self.Nav or Vector2.new(Root.Position.X - Route.Point.X, Root.Position.Z - Route.Point.Z).Magnitude > Reach or math.abs(Root.Position.Y - Route.Point.Y) > 14 then
+		if not Self:Travel(Goal, 0.75) then Self.WorkStatus = "Travelling to " .. Route.Id; return end
 	end
 	local Entry = Self:GatherEntry(Model)
 	if not Self.Bindings.GatherStart or not Entry then Self.WorkStatus = "Finding native gathering controller"; return end
@@ -1937,7 +1990,7 @@ function Suite.QuestWork(Self, Activity)
 	local Half = Size / 2
 	local Point = Frame:PointToWorldSpace(Vector3.new(math.clamp(Local.X, -Half.X, Half.X), math.clamp(Local.Y, -Half.Y, Half.Y), math.clamp(Local.Z, -Half.Z, Half.Z)))
 	Self.WorkStatus = "Hunting " .. tostring(Target:GetAttribute("DisplayName") or Objective.mob)
-	if (Point - Root.Position).Magnitude > Range * 0.85 then
+	if Self.Nav or (Point - Root.Position).Magnitude > Range * 0.85 then
 		local Away = (Root.Position - Frame.Position) * Vector3.new(1, 0, 1)
 		if Away.Magnitude < 0.01 then Away = Vector3.new(0, 0, 1) end
 		local Stand = Frame.Position + Away.Unit * (math.max(Size.X, Size.Z) / 2 + Range * 0.55)
@@ -2138,7 +2191,7 @@ Farm:Section("Hunt selection")
 Suite.Controls.QuestChoice = Farm:Dropdown("Quest", {flag = "QuestChoice", list = {"Automatic"}}, function(Value) if Suite.Ready then Suite.Settings.Quest = Value; Suite.SaveAt = os.clock() + 0.75 end end)
 Farm:Toggle("Include boss hunts", {location = Suite.Settings, flag = "BossQuests", default = Suite.Settings.BossQuests}, function() Suite.CatalogDirty = true; Suite.SaveAt = os.clock() + 0.75 end)
 Suite.Controls.Resources = Farm:MultiSelectList("Resource selection", {flag = "ResourceChoices", list = {"All resources"}, default = {}}, function(Value) if Suite.Ready then Suite.Settings.Resources = table.clone(Value); Suite.SaveAt = os.clock() + 0.75 end end)
-Farm:Label("Work toggles take turns. Fishing needs nearby water; crafting uses your nearby station. Travel uses slow tweens with float and noclip.", {height = 75, textSize = 11})
+Farm:Label("Work toggles take turns. Travel crosses underground with float and noclip, then surfaces for interactions. Fishing needs nearby water; crafting uses your nearby station.", {height = 75, textSize = 11})
 Craft:Section("Recipe queue")
 Craft:Dropdown("Profession", {flag = "Profession", list = {"Smithing", "Cooking", "Alchemy", "Tailoring", "Woodworking"}, default = Suite.Settings.CraftSkill}, function(Value)
 	if Value ~= Suite.Settings.CraftSkill then Suite.Settings.Recipe = "Select a recipe" end
@@ -2256,7 +2309,7 @@ table.insert(Suite.Connections, RunService.Heartbeat:Connect(function()
 		if Suite.SaveAt and os.clock() >= Suite.SaveAt then Suite:Save() end
 		if Suite.Ready and Suite.CatalogPending then Suite:RefreshCatalog() end
 		Suite.Labels.Combat:Refresh(Suite.CombatStatus .. "\n" .. Suite.DiscoveryStatus)
-		Suite.Labels.Work:Refresh(Suite.WorkStatus)
+		Suite.Labels.Work:Refresh(Suite.WorkStatus .. (Suite.Nav and "\nUnderground travel · " .. tostring(Suite.Nav.Phase) or ""))
 		Suite.Labels.Status:Refresh((Suite.Ready and Player:GetAttribute("InWorld") ~= true and "Enter the world to start automation" or Suite.Status) .. string.format("\nAttacks %d · Nodes %d · Fish %d · Crafts %d", Suite.Counts.Attacks, Suite.Counts.Gathered, Suite.Counts.Caught, Suite.Counts.Crafted))
 	end)
 	if not Success then Suite.Failures.Ui = tostring(Failure) else Suite.Failures.Ui = nil end
