@@ -5,14 +5,14 @@ local RunService = game:GetService("RunService")
 local CollectionService = game:GetService("CollectionService")
 local UserInputService = game:GetService("UserInputService")
 local HttpService = game:GetService("HttpService")
-local PathfindingService = game:GetService("PathfindingService")
+local TweenService = game:GetService("TweenService")
 while not game:IsLoaded() or not Players.LocalPlayer or not Players.LocalPlayer:FindFirstChild("PlayerGui") do task.wait() end
 local Player = Players.LocalPlayer
 local Previous = Environment.LinkStartSuite
 if Previous then Previous:Destroy() end
 local Suite = {
-	Version = "2026-12-07.1", Flags = {}, Native = {}, Remotes = {}, Bindings = {}, Controllers = {}, Connections = {}, Hooks = {}, Controls = {}, Labels = {}, Nodes = {}, Npcs = {}, Stations = {}, Routes = {}, NodeChoices = {}, RecipeChoices = {}, QuestChoices = {}, Failures = {}, Backoff = {}, Threats = {}, Visuals = {}, Counts = {Attacks = 0, Strikes = 0, Gathered = 0, Caught = 0, Crafted = 0, Redirected = 0},
-	Settings = {Quest = "Automatic", BossQuests = false, Resources = {}, CraftSkill = "Smithing", Recipe = "Select a recipe", Batch = 1, Fov = 180, HeadChance = 40, HitChance = 100, AimRange = 300, AimPlayers = false, AimMobs = true, IgnoreParty = true, EspRange = 600, RepairAt = 20, HealAt = 35, TravelRange = 1500, AutoFuel = true},
+	Version = "2026-12-07.2", Flags = {}, Native = {}, Remotes = {}, Bindings = {}, Controllers = {}, Connections = {}, Hooks = {}, Controls = {}, Labels = {}, Nodes = {}, Npcs = {}, Stations = {}, Routes = {}, RecipeChoices = {}, QuestChoices = {}, Failures = {}, Backoff = {}, Threats = {}, Visuals = {}, Counts = {Attacks = 0, Strikes = 0, Gathered = 0, Caught = 0, Crafted = 0, Redirected = 0},
+	Settings = {Quest = "Automatic", BossQuests = false, Resources = {}, CraftSkill = "Smithing", Recipe = "Select a recipe", Batch = 1, Fov = 180, HeadChance = 40, HitChance = 100, AimRange = 300, AimPlayers = false, AimMobs = true, IgnoreParty = true, EspRange = 600, RepairAt = 20, HealAt = 35, TravelRange = 1500, TravelSpeed = 20, AutoFuel = true},
 	Status = "Loading native systems", CombatStatus = "Combat off", WorkStatus = "Work off", DiscoveryStatus = "Waiting for controllers", Dead = false,
 	SettingsFile = "link-start-settings-" .. game.PlaceId .. "-" .. Player.UserId .. ".json", RoutesFile = "link-start-routes-" .. game.PlaceId .. ".json"
 }
@@ -29,7 +29,7 @@ if type(readfile) == "function" then
 		end
 	end
 end
-for Key, Bounds in {Batch = {1, 10}, Fov = {30, 500}, HeadChance = {0, 100}, HitChance = {0, 100}, AimRange = {10, 600}, EspRange = {50, 3000}, RepairAt = {1, 90}, HealAt = {5, 90}, TravelRange = {100, 5000}} do Suite.Settings[Key] = math.clamp(Suite.Settings[Key], Bounds[1], Bounds[2]) end
+for Key, Bounds in {Batch = {1, 10}, Fov = {30, 500}, HeadChance = {0, 100}, HitChance = {0, 100}, AimRange = {10, 600}, EspRange = {50, 3000}, RepairAt = {1, 90}, HealAt = {5, 90}, TravelRange = {100, 5000}, TravelSpeed = {5, 30}} do Suite.Settings[Key] = math.clamp(Suite.Settings[Key], Bounds[1], Bounds[2]) end
 
 function Suite.Save(Self)
 	Self.SaveAt = nil
@@ -51,10 +51,17 @@ function Suite.CanAct(Self)
 end
 
 function Suite.StopTravel(Self)
-	local _, Root, Humanoid = Self:Character()
-	if Self.Nav and Root then Humanoid:MoveTo(Root.Position) end
-	if Self.Nav and Self.Nav.Blocked then Self.Nav.Blocked:Disconnect() end
+	local Nav = Self.Nav
 	Self.Nav = nil
+	if not Nav then return end
+	if Nav.Step then Nav.Step:Disconnect() end
+	if Nav.Added then Nav.Added:Disconnect() end
+	if Nav.Tween then Nav.Tween:Cancel() end
+	if Nav.Velocity then Nav.Velocity:Destroy() end
+	if Nav.Gyro then Nav.Gyro:Destroy() end
+	for Part, Collidable in Nav.Collisions do if Part.Parent then Part.CanCollide = Collidable end end
+	if Nav.Humanoid.Parent then Nav.Humanoid.PlatformStand, Nav.Humanoid.AutoRotate = Nav.PlatformStand, Nav.AutoRotate end
+	if Nav.Root.Parent then Nav.Root.AssemblyLinearVelocity, Nav.Root.AssemblyAngularVelocity = Vector3.zero, Vector3.zero end
 end
 
 function Suite.FinishWork(Self, Message)
@@ -101,6 +108,7 @@ function Suite.Destroy(Self)
 	for _, Visual in Self.Visuals do for _, Object in Visual do if typeof(Object) == "Instance" then Object:Destroy() end end end
 	if Self.Library then Self.Library:Destroy() end
 	if Self.Overlay then Self.Overlay:Destroy() end
+	if Self.WorldVisuals then Self.WorldVisuals:Destroy() end
 	if Environment.LinkStartSuite == Self then Environment.LinkStartSuite = nil end
 end
 
@@ -111,44 +119,56 @@ function Suite.Count(Self, Id)
 end
 
 function Suite.Travel(Self, Goal, Radius)
-	local _, Root, Humanoid = Self:Character()
+	local Character, Root, Humanoid = Self:Character()
 	if not Root then return false end
-	if (Root.Position - Goal).Magnitude <= Radius then Self:StopTravel(); return true end
 	local Now = os.clock()
+	local Distance = (Root.Position - Goal).Magnitude
+	if Distance <= Radius then Self:StopTravel(); return true end
+	if Self.BlockOwned or Self.HeldSkill and Now < Self.HeldSkill.Until or Root.Anchored then Self:StopTravel(); return false end
 	local Nav = Self.Nav
-	if not Nav or (Nav.Goal - Goal).Magnitude > 8 then
+	if Nav and (Nav.Root ~= Root or Nav.Owner ~= Self.Activity) then Self:StopTravel(); Nav = nil end
+	if not Nav then
 		Self:StopTravel()
-		Nav = {Goal = Goal, Root = Root, At = Now, LastProgress = Now, LastPoint = Root.Position, NextPlan = 0}
+		Nav = {Root = Root, Humanoid = Humanoid, Owner = Self.Activity, Goal = Goal, Rotation = Root.CFrame.Rotation, PlatformStand = Humanoid.PlatformStand, AutoRotate = Humanoid.AutoRotate, Collisions = {}, LastProgress = Now, Distance = Distance}
 		Self.Nav = Nav
-	end
-	if Nav.Root ~= Root then Self:StopTravel(); return false end
-	if (Root.Position - Nav.LastPoint).Magnitude > 1.5 then Nav.LastPoint, Nav.LastProgress = Root.Position, Now end
-	if Now - Nav.LastProgress > 3 then Nav.Path = nil; Nav.NextPlan = math.min(Nav.NextPlan, Now) end
-	if Now >= Nav.NextPlan and not Nav.Planning and (not Nav.Path or (Nav.Goal - Goal).Magnitude > 3) then
-		Nav.NextPlan, Nav.Planning = Now + 2, true
-		local Start = Root.Position
-		task.spawn(function()
-			local Path = PathfindingService:CreatePath({AgentRadius = 2, AgentHeight = 6, AgentCanJump = true, WaypointSpacing = 6})
-			local Success = pcall(Path.ComputeAsync, Path, Start, Goal)
+		Humanoid:Move(Vector3.zero)
+		Humanoid.PlatformStand, Humanoid.AutoRotate = true, false
+		Nav.Velocity = Instance.new("BodyVelocity")
+		Nav.Velocity.Name = "LinkStartTravelVelocity"
+		Nav.Velocity.MaxForce = Vector3.new(9000000, 9000000, 9000000)
+		Nav.Velocity.Velocity = Vector3.zero
+		Nav.Velocity.Parent = Root
+		Nav.Gyro = Instance.new("BodyGyro")
+		Nav.Gyro.Name = "LinkStartTravelGyro"
+		Nav.Gyro.MaxTorque = Vector3.new(9000000, 9000000, 9000000)
+		Nav.Gyro.P = 90000
+		Nav.Gyro.CFrame = Root.CFrame
+		Nav.Gyro.Parent = Root
+		for _, Part in Character:GetDescendants() do if Part:IsA("BasePart") then Nav.Collisions[Part] = Part.CanCollide; Part.CanCollide = false end end
+		Nav.Added = Character.DescendantAdded:Connect(function(Part)
+			if Part:IsA("BasePart") then Nav.Collisions[Part] = Part.CanCollide; Part.CanCollide = false end
+		end)
+		Nav.Step = RunService.PreSimulation:Connect(function()
 			if Self.Dead or Self.Nav ~= Nav then return end
-			Nav.Planning = false
-			if Success and Path.Status == Enum.PathStatus.Success then
-				if Nav.Blocked then Nav.Blocked:Disconnect() end
-				Nav.Path, Nav.Waypoints, Nav.Index, Nav.Goal = Path, Path:GetWaypoints(), 2, Goal
-				Nav.Blocked = Path.Blocked:Connect(function(Index) if Index >= Nav.Index then Nav.Path = nil; Nav.NextPlan = 0 end end)
-			else
-				Nav.Path = nil
-			end
+			if not Self:CanAct() or Player.Character ~= Character or Nav.Owner ~= Self.Activity or Nav.Owner and not Self.Flags[Nav.Owner.Kind] then Self:StopTravel(); return end
+			Root.AssemblyLinearVelocity, Root.AssemblyAngularVelocity = Vector3.zero, Vector3.zero
+			Humanoid.PlatformStand, Humanoid.AutoRotate = true, false
+			Nav.Gyro.CFrame = Root.CFrame
+			for Part in Nav.Collisions do if Part.Parent then Part.CanCollide = false end end
 		end)
 	end
-	local Waypoint = Nav.Path and Nav.Waypoints[Nav.Index]
-	if Waypoint and (Root.Position - Waypoint.Position).Magnitude < 3 then Nav.Index += 1; Waypoint = Nav.Waypoints[Nav.Index] end
-	if Waypoint and Waypoint.Action == Enum.PathWaypointAction.Jump then Humanoid.Jump = true end
-	if Now >= (Nav.NextMove or 0) then
-		Nav.NextMove = Now + 0.35
-		Humanoid:MoveTo(Waypoint and Waypoint.Position or Goal)
+	local Speed = Self.Settings.TravelSpeed
+	if not Nav.Tween or Nav.Speed ~= Speed or (Nav.Goal - Goal).Magnitude > 1.5 and Now >= (Nav.RetargetAt or 0) then
+		if Nav.Tween then Nav.Tween:Cancel() end
+		if (Nav.Goal - Goal).Magnitude > 1.5 then Nav.Distance, Nav.LastProgress = Distance, Now end
+		Nav.Goal, Nav.Speed, Nav.RetargetAt = Goal, Speed, Now + 0.35
+		local Destination = Goal - (Goal - Root.Position).Unit * Radius * 0.5
+		Nav.Tween = TweenService:Create(Root, TweenInfo.new((Destination - Root.Position).Magnitude / Speed, Enum.EasingStyle.Linear), {CFrame = CFrame.new(Destination) * Nav.Rotation})
+		Nav.Tween:Play()
 	end
-	if Now - Nav.At > 35 and Now - Nav.LastProgress > 6 then Self.WorkStatus = "Route blocked; reconsidering destination"; return false, "blocked" end
+	if Distance < Nav.Distance - 1 then Nav.Distance, Nav.LastProgress = Distance, Now end
+	if Self.Activity then Self.Activity.Deadline = math.max(Self.Activity.Deadline, Now + Distance / Speed + 30) end
+	if Now - Nav.LastProgress > 8 then Self:FinishWork("Tween travel stalled; retrying shortly"); Self.NextWork = Now + 5; return false, "blocked" end
 	return false
 end
 
@@ -1366,6 +1386,7 @@ end
 
 function Suite.CombatStep(Self)
 	if not Self:CanAct() then Self:Release(); return end
+	if Self.Nav then return end
 	local Character, Root = Self:Character()
 	local Now = os.clock()
 	if not Self.HeldSkill and not Self.Flags.MeleeMobs and not Self.Flags.MeleePlayers and not (Self.Activity and Self.Activity.Kind == "Quest" and Self.Activity.Enemy) then Self.ForcedTarget = nil; return end
@@ -1889,7 +1910,7 @@ function Suite.QuestWork(Self, Activity)
 	for Index, Entry in Quest.objectives do if (not Step or Step == Index) and (Data and Data.counts and Data.counts[Index] or 0) < Entry.count then Objective = Entry; break end end
 	if not Objective then Self.WorkStatus = "Waiting for quest progress confirmation"; return end
 	if Activity.Enemy and Activity.Enemy:GetAttribute("MobId") ~= Objective.mob then Activity.Enemy = nil end
-	local _, Root = Self:Character()
+	local Character, Root, Humanoid = Self:Character()
 	local Target = Activity.Enemy or Self:Nearest(Self.Settings.TravelRange, Objective.mob, false)
 	if not Target then
 		local Spawn, Distance
@@ -1920,27 +1941,24 @@ function Suite.QuestWork(Self, Activity)
 		local Away = (Root.Position - Frame.Position) * Vector3.new(1, 0, 1)
 		if Away.Magnitude < 0.01 then Away = Vector3.new(0, 0, 1) end
 		local Stand = Frame.Position + Away.Unit * (math.max(Size.X, Size.Z) / 2 + Range * 0.55)
-		Stand = Vector3.new(Stand.X, Frame.Position.Y - (Target:GetAttribute("RootHeight") or 3) + 1, Stand.Z)
+		local Clearance = Humanoid.HipHeight + Root.Size.Y / 2
+		if Humanoid.RigType == Enum.HumanoidRigType.R6 then local Leg = Character:FindFirstChild("Left Leg"); Clearance += Leg and Leg.Size.Y or 2 end
+		local Ground = Self.Native.Mobs.cframeOf(Target).Position.Y - (Target:GetAttribute("RootHeight") or 3)
+		Stand = Vector3.new(Stand.X, Ground + Clearance, Stand.Z)
 		Self:Travel(Stand, 2)
 	else
 		Self:StopTravel()
 	end
 end
 
-function Suite.Render(Self)
-	local Camera = workspace.CurrentCamera
+function Suite.CollectEsp(Self)
 	local _, Root = Self:Character()
-	if not Camera then return end
-	local Center = Camera.ViewportSize / 2
-	Self.Circle.Position = UDim2.fromOffset(Center.X, Center.Y)
-	Self.Circle.Size = UDim2.fromOffset(Self.Settings.Fov * 2, Self.Settings.Fov * 2)
-	Self.Circle.Visible = Self.Flags.Silent == true
 	local Entries = {}
 	if Root and Self.Ready then
 		if Self.Flags.MobEsp then
 			for _, Handle in Self.Native.Mobs.handles() do
 				local Model = Self.Native.Mobs.modelOf(Handle)
-				if Model and Model.Parent and (Handle:GetAttribute("Health") or 0) > 0 then
+				if Model and Model:IsDescendantOf(workspace) and Handle:GetAttribute("Dead") ~= true and (Handle:GetAttribute("Health") or 0) > 0 then
 					local Frame, Size = Self.Native.Mobs.boxOf(Handle)
 					table.insert(Entries, {Object = Handle, Model = Model, Frame = Frame, Size = Size, Name = Handle:GetAttribute("DisplayName") or Handle:GetAttribute("MobId") or Model.Name, Health = Handle:GetAttribute("Health"), Maximum = Handle:GetAttribute("MaxHealth")})
 				end
@@ -1977,13 +1995,26 @@ function Suite.Render(Self)
 	end
 	for _, Entry in Entries do Entry.Distance = (Entry.Frame.Position - Root.Position).Magnitude end
 	table.sort(Entries, function(A, B) return A.Distance < B.Distance end)
+	Self.EspEntries = Entries
+end
+
+function Suite.Render(Self)
+	local Camera = workspace.CurrentCamera
+	if not Camera then return end
+	local Center = Camera.ViewportSize / 2
+	Self.Circle.Position = UDim2.fromOffset(Center.X, Center.Y)
+	Self.Circle.Size = UDim2.fromOffset(Self.Settings.Fov * 2, Self.Settings.Fov * 2)
+	Self.Circle.Visible = Self.Flags.Silent == true
 	local Visible = {}
-	for Index, Entry in Entries do
-		if Index > 100 or Entry.Distance > Self.Settings.EspRange then break end
+	local Drawn = 0
+	for _, Entry in Self.EspEntries or {} do
+		if Drawn >= 100 or Entry.Distance > Self.Settings.EspRange then break end
+		if not Entry.Model:IsDescendantOf(workspace) then continue end
 		local _, OnScreen = Camera:WorldToViewportPoint(Entry.Frame.Position)
 		if not OnScreen then continue end
 		local Part = Entry.Model.PrimaryPart or Entry.Model:FindFirstChildWhichIsA("BasePart", true)
 		if not Part then continue end
+		Drawn += 1
 		Visible[Entry.Object] = true
 		local Visual = Self.Visuals[Entry.Object]
 		if not Visual then
@@ -1992,11 +2023,11 @@ function Suite.Render(Self)
 			Visual.Highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
 			Visual.Highlight.FillTransparency = 0.85
 			Visual.Highlight.OutlineTransparency = 0.1
-			Visual.Highlight.Parent = Self.Overlay
+			Visual.Highlight.Parent = Self.WorldVisuals
 			Visual.Label = Instance.new("BillboardGui")
 			Visual.Label.AlwaysOnTop = true
 			Visual.Label.SizeOffset = Vector2.new(0, -0.5)
-			Visual.Label.Parent = Self.Overlay
+			Visual.Label.Parent = Self.WorldVisuals
 			Visual.Text = Instance.new("TextLabel")
 			Visual.Text.BackgroundTransparency = 1
 			Visual.Text.Size = UDim2.new(1, 0, 1, -5)
@@ -2041,6 +2072,7 @@ function Suite.Render(Self)
 	end
 end
 
+if setthreadidentity then setthreadidentity(8) end
 local Parts = {}
 for Index = 1, 4 do Parts[Index] = game:HttpGet("https://raw.githubusercontent.com/theneutral0ne/wally-modified/305b055f1e18f140d82a8debe509c99d31423805/wally-modified-parts/part" .. Index .. ".lua") end
 local Source = table.concat(Parts, "\n")
@@ -2065,6 +2097,9 @@ Suite.Overlay.ResetOnSpawn = false
 Suite.Overlay.IgnoreGuiInset = true
 Suite.Overlay.DisplayOrder = 999999
 Suite.Overlay.Parent = Library.RootGui.Parent
+Suite.WorldVisuals = Instance.new("Folder")
+Suite.WorldVisuals.Name = "LinkStartVisuals"
+Suite.WorldVisuals.Parent = workspace
 Suite.Circle = Instance.new("Frame")
 Suite.Circle.AnchorPoint = Vector2.new(0.5, 0.5)
 Suite.Circle.BackgroundTransparency = 1
@@ -2103,7 +2138,7 @@ Farm:Section("Hunt selection")
 Suite.Controls.QuestChoice = Farm:Dropdown("Quest", {flag = "QuestChoice", list = {"Automatic"}}, function(Value) if Suite.Ready then Suite.Settings.Quest = Value; Suite.SaveAt = os.clock() + 0.75 end end)
 Farm:Toggle("Include boss hunts", {location = Suite.Settings, flag = "BossQuests", default = Suite.Settings.BossQuests}, function() Suite.CatalogDirty = true; Suite.SaveAt = os.clock() + 0.75 end)
 Suite.Controls.Resources = Farm:MultiSelectList("Resource selection", {flag = "ResourceChoices", list = {"All resources"}, default = {}}, function(Value) if Suite.Ready then Suite.Settings.Resources = table.clone(Value); Suite.SaveAt = os.clock() + 0.75 end end)
-Farm:Label("Work toggles take turns. Fishing needs nearby water; crafting uses your nearby station. Travel uses the native walking speed.", {height = 75, textSize = 11})
+Farm:Label("Work toggles take turns. Fishing needs nearby water; crafting uses your nearby station. Travel uses slow tweens with float and noclip.", {height = 75, textSize = 11})
 Craft:Section("Recipe queue")
 Craft:Dropdown("Profession", {flag = "Profession", list = {"Smithing", "Cooking", "Alchemy", "Tailoring", "Woodworking"}, default = Suite.Settings.CraftSkill}, function(Value)
 	if Value ~= Suite.Settings.CraftSkill then Suite.Settings.Recipe = "Select a recipe" end
@@ -2119,7 +2154,7 @@ for _, Row in {{"AimPlayers", "Target players", Combat}, {"AimMobs", "Target ene
 end
 for _, Row in {
 	{"Fov", "Aim circle radius", 30, 500, Combat}, {"HeadChance", "Player head targeting %", 0, 100, Combat}, {"HitChance", "Silent aim chance %", 0, 100, Combat}, {"AimRange", "Aim distance", 10, 600, Combat},
-	{"TravelRange", "Maximum farm travel distance", 100, 5000, Farm}, {"Batch", "Craft batch size", 1, 10, Craft}, {"RepairAt", "Repair below durability %", 1, 90, Craft}, {"EspRange", "ESP distance", 50, 3000, Esp}, {"HealAt", "Heal below HP %", 5, 90, Misc}
+	{"TravelRange", "Maximum farm travel distance", 100, 5000, Farm}, {"TravelSpeed", "Tween speed (studs/sec)", 5, 30, Farm}, {"Batch", "Craft batch size", 1, 10, Craft}, {"RepairAt", "Repair below durability %", 1, 90, Craft}, {"EspRange", "ESP distance", 50, 3000, Esp}, {"HealAt", "Heal below HP %", 5, 90, Misc}
 } do
 	local Key, Label, Minimum, Maximum, Tab = table.unpack(Row)
 	Suite.Controls[Key] = Tab:Slider(Label, {location = Suite.Settings, flag = Key, default = Suite.Settings[Key], min = Minimum, max = Maximum, precise = true, decimals = 0, step = 1}, function() Suite.SaveAt = os.clock() + 0.75 end)
@@ -2147,7 +2182,7 @@ local function Slide(Input)
 	local Ratio = math.clamp((Input.Position.X - Track.AbsolutePosition.X - 42) / math.max(1, Track.AbsoluteSize.X - 42), 0, 1)
 	Slider:Set(Slider.Minimum + (Slider.Maximum - Slider.Minimum) * Ratio)
 end
-for _, Row in {{"Fov", 30, 500}, {"HeadChance", 0, 100}, {"HitChance", 0, 100}, {"AimRange", 10, 600}, {"TravelRange", 100, 5000}, {"Batch", 1, 10}, {"RepairAt", 1, 90}, {"EspRange", 50, 3000}, {"HealAt", 5, 90}} do
+for _, Row in {{"Fov", 30, 500}, {"HeadChance", 0, 100}, {"HitChance", 0, 100}, {"AimRange", 10, 600}, {"TravelRange", 100, 5000}, {"TravelSpeed", 5, 30}, {"Batch", 1, 10}, {"RepairAt", 1, 90}, {"EspRange", 50, 3000}, {"HealAt", 5, 90}} do
 	local Control = Suite.Controls[Row[1]]
 	Control.Minimum, Control.Maximum = Row[2], Row[3]
 	table.insert(Suite.Connections, Control.Root.InputBegan:Connect(function(Input)
@@ -2167,59 +2202,71 @@ end))
 table.insert(Suite.Connections, UserInputService.WindowFocusReleased:Connect(function() Touch, Slider, Drag = nil, nil, nil end))
 Window:Center()
 
-function Suite.RefreshCatalog(Self)
+function Suite.BuildCatalog(Self)
 	Self.CatalogDirty = false
+	local Profession = Self.Settings.CraftSkill
 	local Quests = {"Automatic"}
-	table.clear(Self.QuestChoices)
+	local QuestChoices, RecipeChoices = {}, {}
 	for _, Quest in Self.Native.QuestData do
-		if Self:HuntQuest(Quest) then local Label = Quest.name .. " [" .. Quest.id .. "]"; table.insert(Quests, Label); Self.QuestChoices[Label] = Quest end
+		if Self:HuntQuest(Quest) then local Label = Quest.name .. " [" .. Quest.id .. "]"; table.insert(Quests, Label); QuestChoices[Label] = Quest end
 	end
 	table.sort(Quests, function(A, B) if A == "Automatic" then return true elseif B == "Automatic" then return false else return A < B end end)
-	local QuestKey = table.concat(Quests, "|")
-	if Self.QuestListKey ~= QuestKey then Self.QuestListKey = QuestKey; Self.Controls.QuestChoice:Refresh(Quests) end
-	Self.Controls.QuestChoice:Set(table.find(Quests, Self.Settings.Quest) and Self.Settings.Quest or "Automatic", false)
 	local Resources = {"All resources"}
 	for Id, Kind in Self.Native.Life.Nodes do if Kind.skill == "Mining" or Kind.skill == "Lumbering" or Kind.herb then table.insert(Resources, Id) end end
 	table.sort(Resources)
-	if not Self.ResourcesListed then
-		Self.ResourcesListed = true
-		Self.Controls.Resources:Refresh(Resources, false, false)
-		Self.Controls.Resources:SetMany(Self.Settings.Resources, true, false)
-	end
 	local Recipes = {"Select a recipe"}
-	table.clear(Self.RecipeChoices)
 	for Id, Recipe in Self.Native.Life.Recipes do
-		if Recipe.skill == Self.Settings.CraftSkill and Self.Native.Life.known(Recipe, Self.Native.Inventory.materials) then
+		if Recipe.skill == Profession and Self.Native.Life.known(Recipe, Self.Native.Inventory.materials) then
 			local Definition = Self.Native.Items.Items[Recipe.item]
 			local Label = (Definition and Definition.name or Recipe.item) .. " [" .. Id .. "]"
 			table.insert(Recipes, Label)
-			Self.RecipeChoices[Label] = Recipe
+			RecipeChoices[Label] = Recipe
 		end
 	end
 	table.sort(Recipes)
-	local RecipeKey = table.concat(Recipes, "|")
-	if Self.RecipeListKey ~= RecipeKey then Self.RecipeListKey = RecipeKey; Self.Controls.RecipeChoice:Refresh(Recipes) end
-	Self.Controls.RecipeChoice:Set(table.find(Recipes, Self.Settings.Recipe) and Self.Settings.Recipe or "Select a recipe", false)
+	if Profession ~= Self.Settings.CraftSkill then return end
+	Self.QuestChoices, Self.RecipeChoices = QuestChoices, RecipeChoices
+	Self.CatalogSnapshot = {Quests = Quests, Recipes = Recipes, Resources = Resources}
+	Self.CatalogPending = true
+end
+
+function Suite.RefreshCatalog(Self)
+	local Catalog = Self.CatalogSnapshot
+	if not Catalog then return end
+	local QuestKey = table.concat(Catalog.Quests, "|")
+	if Self.QuestListKey ~= QuestKey then Self.QuestListKey = QuestKey; Self.Controls.QuestChoice:Refresh(Catalog.Quests) end
+	Self.Controls.QuestChoice:Set(table.find(Catalog.Quests, Self.Settings.Quest) and Self.Settings.Quest or "Automatic", false)
+	if not Self.ResourcesListed then
+		Self.ResourcesListed = true
+		Self.Controls.Resources:Refresh(Catalog.Resources, false, false)
+		Self.Controls.Resources:SetMany(Self.Settings.Resources, true, false)
+	end
+	local RecipeKey = table.concat(Catalog.Recipes, "|")
+	if Self.RecipeListKey ~= RecipeKey then Self.RecipeListKey = RecipeKey; Self.Controls.RecipeChoice:Refresh(Catalog.Recipes) end
+	Self.Controls.RecipeChoice:Set(table.find(Catalog.Recipes, Self.Settings.Recipe) and Self.Settings.Recipe or "Select a recipe", false)
+	Self.CatalogPending = false
 end
 
 local NextUi, NextRender = 0, 0
 table.insert(Suite.Connections, RunService.Heartbeat:Connect(function()
 	if Suite.Dead or os.clock() < NextUi then return end
+	if setthreadidentity then setthreadidentity(8) end
 	NextUi = os.clock() + 0.25
 	local Success, Failure = pcall(function()
 		if Suite.SaveAt and os.clock() >= Suite.SaveAt then Suite:Save() end
-		if Suite.Ready and Suite.CatalogDirty then Suite:RefreshCatalog() end
+		if Suite.Ready and Suite.CatalogPending then Suite:RefreshCatalog() end
 		Suite.Labels.Combat:Refresh(Suite.CombatStatus .. "\n" .. Suite.DiscoveryStatus)
 		Suite.Labels.Work:Refresh(Suite.WorkStatus)
 		Suite.Labels.Status:Refresh((Suite.Ready and Player:GetAttribute("InWorld") ~= true and "Enter the world to start automation" or Suite.Status) .. string.format("\nAttacks %d · Nodes %d · Fish %d · Crafts %d", Suite.Counts.Attacks, Suite.Counts.Gathered, Suite.Counts.Caught, Suite.Counts.Crafted))
 	end)
-	if not Success then Suite.Failures.Ui = tostring(Failure) end
+	if not Success then Suite.Failures.Ui = tostring(Failure) else Suite.Failures.Ui = nil end
 end))
 table.insert(Suite.Connections, RunService.RenderStepped:Connect(function()
 	if Suite.Dead or os.clock() < NextRender then return end
+	if setthreadidentity then setthreadidentity(8) end
 	NextRender = os.clock() + 1 / 20
 	local Success, Failure = pcall(Suite.Render, Suite)
-	if not Success then Suite.Failures.Render = tostring(Failure) end
+	if not Success then Suite.Failures.Render = tostring(Failure) else Suite.Failures.Render = nil end
 end))
 
 function Suite.UtilityStep(Self)
@@ -2365,7 +2412,11 @@ task.spawn(function()
 	if setthreadidentity then setthreadidentity(2) end
 	while not Suite.Dead do
 		if Suite.Ready then
-			for _, Method in {"DefenceStep", "WorkStep", "CombatStep", "UtilityStep"} do
+			if Suite.CatalogDirty and os.clock() >= (Suite.CatalogRetryAt or 0) then
+				local Success, Failure = pcall(Suite.BuildCatalog, Suite)
+				if not Success then Suite.CatalogDirty = true; Suite.CatalogRetryAt = os.clock() + 3; Suite.Failures.Catalog = tostring(Failure) else Suite.Failures.Catalog = nil end
+			end
+			for _, Method in {"DefenceStep", "WorkStep", "CombatStep", "UtilityStep", "CollectEsp"} do
 				local Success, Failure = pcall(Suite[Method], Suite)
 				if not Success then Suite.Failures[Method] = tostring(Failure); Suite.Status = Method .. ": " .. tostring(Failure); if Method == "WorkStep" then Suite:FinishWork("Work paused after an error"); Suite.NextWork = os.clock() + 3 end end
 			end
