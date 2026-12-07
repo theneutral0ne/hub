@@ -8,6 +8,7 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/theneutral0ne/hub/mai
 
 ## Supported games
 
+- Link Start
 - Beyond Nen
 - Primal Evolved
 - Universal aim automatically loads in other games.

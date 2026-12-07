@@ -3,6 +3,10 @@ if not game:IsLoaded() then
 end
 
 local Games = {
+	[10773025436] = {
+		Path = "games/link-start.lua",
+		Places = {[126607615038559] = true}
+	},
 	[2174306620] = {
 		Path = "games/beyond-nen.lua",
 		Places = {[78073853031462] = true}
