@@ -10,7 +10,7 @@ local Player = Players.LocalPlayer
 local Previous = Environment.AscendiaSuite
 if Previous then Previous:Destroy() end
 local Suite = {
-	Version = "1.8.0", Flags = {}, Settings = {Quest = "Automatic", FarmDepth = 6.5, TravelSpeed = 20, SpeedMultiplier = 1, MeleeRange = 25, RangedSpeedMultiplier = 1, FarmBuffs = true},
+	Version = "1.9.0", Flags = {}, Settings = {Quest = "Automatic", FarmDepth = 6.5, TravelSpeed = 20, SpeedMultiplier = 1, MeleeRange = 25, RangedSpeedMultiplier = 1, FarmBuffs = true},
 	Native = {}, Hooks = {}, Connections = {}, Attributes = {}, Mobs = {}, Controls = {}, Labels = {}, Visited = {}, QuestChoices = {}, Failures = {}, QuestBackoff = {}, QuestReceipts = {}, Rates = {Sent = {}, Allowed = {}, Hits = {}},
 	Counts = {UseSent = 0, Allowed = 0, Rejected = 0, FireSent = 0, HitSent = 0, HitReplies = 0, ExplicitHitAccepts = 0, HpDecreases = 0, Redirected = 0, Queries = 0, DashBypasses = 0, DashSent = 0, DashAllowed = 0, DashRejected = 0, UseAttempts = 0, LocalGates = 0},
 	Chests = {}, Buffs = Previous and Previous.Buffs or {}, ChestStatus = "Chest collection off", BuffStatus = "Farm buffs off",
@@ -307,7 +307,7 @@ function Suite.FarmPosition(Self, Target)
 	local Depth = math.clamp(Self.Settings.FarmDepth, 1, math.max(1, Limit))
 	local Mob = Target:GetAttribute("MobType")
 	if Mob == "Vorgath" or Mob == "Bramwell" then
-		local Blocked, Reason = Self:TowerOccupied(Mob, TargetRoot.Position)
+		local Blocked, Reason = Self:TowerOccupied(Mob, TargetRoot.Position, Target)
 		if Blocked then return nil, Reason end
 		local Top = Box.Position + Vector3.new(0, Extent, 0)
 		local Position = Top + Vector3.new(0, Depth, 0)
@@ -773,7 +773,7 @@ function Suite.InstallHooks(Self)
 		local Eligible = {}
 		for _, Model in Targets do
 			local Part = Self:Hostile(Model)
-			if Part and not ((Self.Flags.Quest or Self.Flags.Boss) and Self:TowerOccupied(Model:GetAttribute("MobType"), Part.Position)) and (not Self.BossFocus or Model == Self.FarmTarget) and (Self:Contact(Model, Root.Position) - Root.Position).Magnitude <= Range and Self:ClearPath(Model, Root.Position) then table.insert(Eligible, Model) end
+			if Part and not ((Self.Flags.Quest or Self.Flags.Boss) and Self:TowerOccupied(Model:GetAttribute("MobType"), Part.Position, Model)) and (not Self.BossFocus or Model == Self.FarmTarget) and (Self:Contact(Model, Root.Position) - Root.Position).Magnitude <= Range and Self:ClearPath(Model, Root.Position) then table.insert(Eligible, Model) end
 		end
 		table.sort(Eligible, function(Left, Right)
 			if Left == Right then return false end
@@ -896,7 +896,7 @@ function Suite.BossChoice(Self, Root)
 		local Part = Self:Hostile(Model)
 		local Mob = Model:GetAttribute("MobType")
 		local InRoom = not Room or Mob ~= "Bramwell" or Part and Part.Position.X >= Room[1] and Part.Position.X <= Room[3] and Part.Position.Z >= Room[2] and Part.Position.Z <= Room[4]
-		if Part and InRoom and Mob ~= "Lazy" and not (Mob == "Bramwell" and SkipBramwell) and Self:BossProfile(Mob) and not Self:TowerOccupied(Mob, Part.Position) then
+		if Part and InRoom and Mob ~= "Lazy" and not (Mob == "Bramwell" and SkipBramwell) and Self:BossProfile(Mob) and not Self:TowerOccupied(Mob, Part.Position, Model) then
 			Known[Mob] = true
 			local Timer, Distance
 			for Entry in Self.BossTimers do
@@ -1009,62 +1009,142 @@ function Suite.Scout(Self, Point, AllowRise)
 	return Ground and (Goal - Root.Position).Magnitude < 8, Ground ~= nil
 end
 
-function Suite.TowerOccupied(Self, Mob, Point)
+function Suite.TraceTowerSight(Self, Origin, Point, Ignore, Params, Budget, Occluders, CameraPath)
+	local Filter = table.clone(Ignore)
+	Params.FilterDescendantsInstances = Filter
+	for Index = 1, 8 do
+		if Budget.Count >= 1024 or (Point - Origin).Magnitude > 15000 then return nil end
+		Budget.Count += 1
+		local Hit = workspace:Raycast(Origin, Point - Origin, Params)
+		if not Hit then return true end
+		local Part = Hit.Instance
+		if not Part then return nil end
+		if Part:IsA("Terrain") then Occluders[Part] = {Terrain = true}; return false, Hit.Position end
+		if Part:IsA("BasePart") and Part.Transparency <= 0.05 and Part.Material ~= Enum.Material.Glass and (not CameraPath or Part.CanCollide) then
+			Occluders[Part] = {Frame = Part.CFrame, Size = Part.Size, Transparency = Part.Transparency, Material = Part.Material, CanQuery = Part.CanQuery}
+			return false, Hit.Position
+		end
+		table.insert(Filter, Part)
+		Params.FilterDescendantsInstances = Filter
+	end
+	return nil
+end
+
+function Suite.TowerOccupied(Self, Mob, Point, Target)
 	if Mob ~= "Vorgath" and Mob ~= "Bramwell" then return false end
-	local Regions = Self.Native.Regions
-	local Id = Regions.At(Point)
-	local Region = Regions.Get(Id)
+	local Id = Self.Native.Regions.At(Point)
+	local Region = Self.Native.Regions.Get(Id)
 	if not Region or not Region.Box or Mob == "Bramwell" and not Id:match("^BossHollow%d+$") then Self.TowerStatus = "Boss area bounds are unavailable · staying hidden"; return true, Self.TowerStatus end
-	local Dungeon = Id:match("^BossHollow%d+$") or Id == "MossGallery" or Id == "MossDescent" or Id == "RootHalls" or Id:match("^MossVoid")
-	local Copy, Distance
-	if Dungeon then
-		for _, Room in Regions.List do
-			if Room.Id:match("^BossHollow%d+$") then
-				local Cost = math.abs(Point.X - (Room.Box[1] + Room.Box[3]) / 2)
-				if not Distance or Cost < Distance then Copy, Distance = Room.Id, Cost end
-			end
-		end
+	local Character, Root = Self:Character()
+	if not Character then return true, "Character bounds are unavailable · staying hidden" end
+	local Depth = math.clamp(Self.Settings.FarmDepth, 1, math.max(1, Self:Reach() - 0.5))
+	local Destination = Point + Vector3.new(0, Depth, 0)
+	local Box = Target and (Target:FindFirstChild("Hurtbox") or Target:FindFirstChild("HumanoidRootPart"))
+	if Box and Box:IsA("BasePart") then
+		local Half = Box.Size / 2
+		local Extent = math.abs(Box.CFrame.RightVector.Y) * Half.X + math.abs(Box.CFrame.UpVector.Y) * Half.Y + math.abs(Box.CFrame.LookVector.Y) * Half.Z
+		Destination = Box.Position + Vector3.new(0, Extent + Depth, 0)
 	end
-	local Key = Mob .. "/" .. Id .. "/" .. (Copy or "World")
+	local Record = Target and Self.Mobs[Target]
+	if not Record or not Record.Ground or not Record.Ground.Y then Self:Stream(Destination) end
+	local Facing = Vector3.new(Root.CFrame.LookVector.X, 0, Root.CFrame.LookVector.Z)
+	if Facing.Magnitude < 0.1 then Facing = Vector3.new(0, 0, -1) end
+	local Pose = Self.Profile and Self.Profile.Projectile and CFrame.lookAt(Destination, Destination + Facing) or CFrame.lookAt(Destination, Destination - Vector3.new(0, 1, 0), Vector3.new(0, 0, 1))
+	local Poses = {Pose}
+	if Self.Travel and Self.Travel.Above and Self.Travel.Target == Target and Root.Position.Y > Self.Travel.Surface then table.insert(Poses, Root.CFrame) end
+	local Bounds, Size = Character:GetBoundingBox()
+	local Half = Vector3.new(math.ceil(Size.X / 2 + 0.5), math.ceil(Size.Y / 2 + 0.5), math.ceil(Size.Z / 2 + 0.5))
+	local Points = {}
+	for _, Frame in Poses do
+		local Low, High
+		for X = -1, 1, 2 do for Y = -1, 1, 2 do for Z = -1, 1, 2 do
+			local Corner = Bounds:PointToWorldSpace(Vector3.new(Half.X * X, Half.Y * Y, Half.Z * Z))
+			local Position = Frame:PointToWorldSpace(Root.CFrame:PointToObjectSpace(Corner))
+			Low = Low and Vector3.new(math.min(Low.X, Position.X), math.min(Low.Y, Position.Y), math.min(Low.Z, Position.Z)) or Position
+			High = High and Vector3.new(math.max(High.X, Position.X), math.max(High.Y, Position.Y), math.max(High.Z, Position.Z)) or Position
+		end end end
+		Low = Vector3.new(math.floor(Low.X / 4) * 4 - 1, math.floor(Low.Y / 4) * 4 - 1, math.floor(Low.Z / 4) * 4 - 1)
+		High = Vector3.new(math.ceil(High.X / 4) * 4 + 1, math.ceil(High.Y / 4) * 4 + 1, math.ceil(High.Z / 4) * 4 + 1)
+		table.insert(Points, (Low + High) / 2)
+		for _, X in {Low.X, High.X} do for _, Y in {Low.Y, High.Y} do for _, Z in {Low.Z, High.Z} do table.insert(Points, Vector3.new(X, Y, Z)) end end end
+	end
+	local Key = Mob .. "/" .. Id
 	local Time = os.clock()
-	local Check = Self.TowerChecks[Key] or {}
-	if Check.At and Time < Check.At then if Check.Blocked then Self.TowerStatus = Check.Reason end; return Check.Blocked, Check.Reason end
-	local Floor = not Region.YMin and Self:GroundY(Point, nil, 0.5)
+	local Check = Self.TowerChecks[Key] or {Observers = {}}
+	local Same = Check.Points and #Check.Points == #Points
+	if Same then for Index, Position in Points do if (Position - Check.Points[Index]).Magnitude > 0.05 then Same = false; break end end end
+	if Same and Check.At and Time < Check.At then if Check.Blocked then Self.TowerStatus = Check.Reason end; return Check.Blocked, Check.Reason end
+	local Others = Players:GetPlayers()
+	local Ignore = {Character}
+	if Self.Alive then table.insert(Ignore, Self.Alive) end
+	for _, Other in Others do if Other.Character then table.insert(Ignore, Other.Character) end end
+	for _, Name in {"ClientVFX", "ClientEffects", "Mounts", "Summons", "AttackRings", "QuestChestFX"} do local Folder = workspace:FindFirstChild(Name); if Folder then table.insert(Ignore, Folder) end end
+	local Params = RaycastParams.new()
+	Params.FilterType, Params.IgnoreWater, Params.RespectCanCollide = Enum.RaycastFilterType.Exclude, true, false
+	local Budget = Self.TowerRayBudget
+	if not Budget or Time >= Budget.Until then Budget = {Count = 0, Until = Time + 0.1}; Self.TowerRayBudget = Budget end
 	local Blocked, Reason = false, nil
-	if not Region.YMin and not Floor then Blocked, Reason = true, "Boss floor has not loaded · staying hidden" end
-	for _, Other in Players:GetPlayers() do
+	local DefaultZoom = game:GetService("StarterPlayer").CameraMaxZoomDistance
+	for Other, Cached in Check.Observers do if Time >= Cached.Until then Check.Observers[Other] = nil end end
+	for _, Other in Others do
 		if Other ~= Player then
-			local Character = Other.Character
-			local Humanoid = Character and Character:FindFirstChildOfClass("Humanoid")
-			local Root = Character and Character:FindFirstChild("HumanoidRootPart")
-			local Membership = Other:GetAttribute("InDungeon")
-			local Elsewhere = Dungeon and Membership ~= "RootHalls" or not Dungeon and (Membership ~= nil or Other:GetAttribute("InVespera") ~= nil)
-			local Active = not Humanoid or Humanoid.Health > 0
-			if Active and Root and Root:IsA("BasePart") and Root:IsDescendantOf(workspace) then
-				local Position, Box = Root.Position, Region.Box
-				local InArea = Position.X >= Box[1] and Position.X <= Box[3] and Position.Z >= Box[2] and Position.Z <= Box[4] and (not Region.YMin or Position.Y >= Region.YMin) and (not Region.YMax or Position.Y <= Region.YMax)
-				if InArea and Copy then
-					local Nearest, Cost
-					for _, Room in Regions.List do
-						if Room.Id:match("^BossHollow%d+$") then
-						local Value = math.abs(Position.X - (Room.Box[1] + Room.Box[3]) / 2)
-						if not Cost or Value < Cost then Nearest, Cost = Room.Id, Value end
-						end
+			local OtherCharacter = Other.Character
+			local OtherRoot = OtherCharacter and OtherCharacter:FindFirstChild("HumanoidRootPart")
+			if OtherRoot and OtherRoot:IsA("BasePart") and OtherRoot:IsDescendantOf(workspace) then
+				local Head = OtherCharacter:FindFirstChild("Head")
+				if not Head or not Head:IsA("BasePart") then Blocked, Reason = true, "An observer's head position is unavailable · staying hidden"; break end
+				local Eye = Head.Position
+				local Zoom = math.max(0, math.min(DefaultZoom, Other.CameraMaxZoomDistance or DefaultZoom))
+				if Other:GetAttribute("InDungeon") or Other:GetAttribute("InVespera") then Zoom = math.min(Zoom, 20) end
+				local Cached = Check.Observers[Other]
+				local Hidden = Cached and #Cached.Points == #Points and Time < Cached.Until and (Cached.Eye - Eye).Magnitude < 0.05 and Cached.Zoom == Zoom
+				if Hidden then for Index, Position in Points do if (Position - Cached.Points[Index]).Magnitude > 0.05 then Hidden = false; break end end end
+				if Hidden then
+					for Part, Data in Cached.Occluders do
+						if not Part:IsDescendantOf(workspace) or not Data.Terrain and (Part.CFrame ~= Data.Frame or Part.Size ~= Data.Size or Part.Transparency ~= Data.Transparency or Part.Material ~= Data.Material or Part.CanQuery ~= Data.CanQuery) then Hidden = false; break end
 					end
-					InArea = Nearest == Copy
 				end
-				if InArea and not Region.YMin and Floor then
-					local OtherFloor = Self:GroundY(Position, nil, 0.5)
-					if OtherFloor then InArea = math.abs(OtherFloor - Floor) <= 2 else Blocked, Reason = true, "A nearby player's floor is unavailable · staying hidden" end
+				if not Hidden then
+					local Delta = Destination - Eye
+					local Forward = Vector3.new(Delta.X, 0, Delta.Z)
+					Forward = Forward.Magnitude > 0.01 and Forward.Unit or Vector3.new(0, 0, -1)
+					local Side, Up = Vector3.new(-Forward.Z, 0, Forward.X), Vector3.new(0, 1, 0)
+					local Origins, Occluders = {}, {}
+					for _, Position in Points do
+						local Clear = Self:TraceTowerSight(Eye, Position, Ignore, Params, Budget, Occluders)
+						if Clear ~= false then Blocked, Reason = true, Clear and (Other.DisplayName or Other.Name or "Another player") .. " could see the farming character" or "Sightline data is incomplete · staying hidden"; break end
+					end
+					if Blocked then break end
+					for _, Distance in {math.min(6, Zoom), Zoom} do
+						for _, Direction in {Forward, -Forward, Side, -Side, Up, -Up, (Side + Up).Unit, (-Side + Up).Unit} do
+							local Clear, Hit = Self:TraceTowerSight(Eye, Eye + Direction * Distance, Ignore, Params, Budget, Occluders, true)
+							if Clear == nil then Blocked, Reason = true, "Camera visibility could not be confirmed · staying hidden"; break end
+							local Origin = Clear and Eye + Direction * Distance or Eye + Direction * math.max(0, (Hit - Eye).Magnitude - 0.5)
+							if (Origin - Eye).Magnitude > 0.5 then table.insert(Origins, Origin) end
+						end
+						if Blocked then break end
+					end
+					if Blocked then break end
+					for _, Origin in Origins do
+						for _, Position in Points do
+							local Clear = Self:TraceTowerSight(Origin, Position, Ignore, Params, Budget, Occluders)
+							if Clear ~= false then Blocked, Reason = true, Clear and (Other.DisplayName or Other.Name or "Another player") .. " could see the farming character" or "Sightline data is incomplete · staying hidden"; break end
+						end
+						if Blocked then break end
+					end
+					if Blocked then break end
+					local Until = Time + 0.5
+					for _, Data in Occluders do if Data.Terrain then Until = Time + 0.1; break end end
+					Check.Observers[Other] = {Eye = Eye, Zoom = Zoom, Points = Points, Until = Until, Occluders = Occluders}
 				end
-				if InArea then Blocked, Reason = true, (Other.DisplayName or Other.Name or "Another player") .. " is in " .. Region.Name; break end
-			elseif Active and not Elsewhere and (Character or Membership == "RootHalls") and not Other:GetAttribute("InCreator") and not Other:GetAttribute("InSlotMenu") and not Other:GetAttribute("ChoosingSlot") then
-				Blocked, Reason = true, "A relevant player position is unavailable · staying hidden"
+			elseif (OtherCharacter or Other:GetAttribute("InDungeon") or Other:GetAttribute("InVespera")) and not Other:GetAttribute("InCreator") and not Other:GetAttribute("InSlotMenu") and not Other:GetAttribute("ChoosingSlot") then
+				Blocked, Reason = true, "An active observer's position is unavailable · staying hidden"
+				break
 			end
 		end
 	end
-	if Blocked then Check.ClearAt = Time + 2 elseif Check.ClearAt and Time < Check.ClearAt then Blocked, Reason = true, "Waiting for the boss area to remain clear" end
-	Check.At, Check.Blocked, Check.Reason = Time + 0.1, Blocked, Reason
+	if Blocked then Check.ClearAt = Time + 2 elseif Check.ClearAt and Time < Check.ClearAt then Blocked, Reason = true, "Waiting for sightlines to remain blocked" end
+	Check.At, Check.Points, Check.Blocked, Check.Reason = Time + 0.1, Points, Blocked, Reason
 	Self.TowerChecks[Key] = Check
 	if Blocked then Self.TowerStatus = Reason end
 	return Blocked, Reason
@@ -1137,7 +1217,9 @@ function Suite.RootHallsStep(Self, Boss)
 		if Entry.Room and not Entry.Leaving then
 			local Room, Box = Entry.Room, Entry.Room.Box
 			local Point = Vector3.new((Box[1] + Box[3]) / 2, (Room.YMin + Room.YMax) / 2, (Box[2] + Box[4]) / 2)
-			local Blocked, Reason = Self:TowerOccupied("Bramwell", Point)
+			local Model = Boss and Boss.Mob == "Bramwell" and Boss.Model or Entry.Target and Entry.Target.Parent
+			local Part = Model and Model:FindFirstChild("HumanoidRootPart")
+			local Blocked, Reason = Self:TowerOccupied("Bramwell", Part and Part.Position or Point, Model)
 			if Blocked then
 				Entry.Busy, Entry.SearchUntil = true, nil
 				Self.BossFocus, Self.FarmTarget, Self.Target, Self.ShotPart = nil, nil, nil, nil
@@ -1258,7 +1340,7 @@ function Suite.QuestStep(Self)
 	if Self.Travel and Self.Travel.Above and Self.Travel.Target then
 		local Part = Self.Travel.Target:FindFirstChild("HumanoidRootPart")
 		if Part then
-			local Blocked, Reason = Self:TowerOccupied(Self.Travel.Target:GetAttribute("MobType"), Part.Position)
+			local Blocked, Reason = Self:TowerOccupied(Self.Travel.Target:GetAttribute("MobType"), Part.Position, Self.Travel.Target)
 			if Blocked then Self.Target, Self.ShotPart = nil, nil; Self:Hold(Self.Travel.Surface); Self.FarmStatus = Reason; return end
 		end
 	end
@@ -1591,7 +1673,7 @@ end)
 Main:Section("Shared farm settings")
 Suite.Controls.FarmDepth = Main:Slider("Farm depth (studs)", {location = Suite.Settings, flag = "FarmDepth", default = Suite.Settings.FarmDepth, min = 1, max = 50, precise = true, step = 0.5, decimals = 1}, function() Suite.SaveAt = os.clock() + 0.5 end)
 Suite.Controls.TravelSpeed = Main:Slider("Travel speed (studs/sec)", {location = Suite.Settings, flag = "TravelSpeed", default = Suite.Settings.TravelSpeed, min = 10, max = 350, precise = true, step = 1, decimals = 0}, function() Suite.SaveAt = os.clock() + 0.5 end)
-Main:Label("Vorgath and Bramwell use depth as height above their hitboxes, only while their area is clear. Root Halls entry is automatic. Lazy Golem is excluded. Other targets stay underground.", {height = 85, textSize = 11})
+Main:Label("Vorgath and Bramwell use depth as height above their hitboxes. Head and third-person sightlines must stay blocked, including nearby levels and doorways. Root Halls entry is automatic. Lazy Golem is excluded.", {height = 85, textSize = 11})
 Suite.Labels.Combat = Main:Label(Suite.CombatStatus, {height = 45, textSize = 11})
 Suite.Labels.Speed = Main:Label("Attack rate: waiting for attacks", {height = 65, textSize = 11})
 Suite.Labels.Farm = Main:Label(Suite.FarmStatus, {height = 100, textSize = 11})
