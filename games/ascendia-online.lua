@@ -10,7 +10,7 @@ local Player = Players.LocalPlayer
 local Previous = Environment.AscendiaSuite
 if Previous then Previous:Destroy() end
 local Suite = {
-	Version = "1.3.0", Flags = {}, Settings = {Quest = "Automatic", FarmDepth = 6.5, TravelSpeed = 20, SpeedMultiplier = 1, MeleeRange = 25, RangedSpeedMultiplier = 1, FarmBuffs = true},
+	Version = "1.3.1", Flags = {}, Settings = {Quest = "Automatic", FarmDepth = 6.5, TravelSpeed = 20, SpeedMultiplier = 1, MeleeRange = 25, RangedSpeedMultiplier = 1, FarmBuffs = true},
 	Native = {}, Hooks = {}, Connections = {}, Attributes = {}, Mobs = {}, Controls = {}, Labels = {}, Visited = {}, QuestChoices = {}, Failures = {}, QuestBackoff = {}, QuestReceipts = {}, Rates = {Sent = {}, Allowed = {}, Hits = {}},
 	Counts = {UseSent = 0, Allowed = 0, Rejected = 0, FireSent = 0, HitSent = 0, HitReplies = 0, ExplicitHitAccepts = 0, HpDecreases = 0, Redirected = 0, Queries = 0, DashBypasses = 0, DashSent = 0, DashAllowed = 0, DashRejected = 0, UseAttempts = 0, LocalGates = 0},
 	Chests = {}, Buffs = Previous and Previous.Buffs or {}, ChestStatus = "Chest collection off", BuffStatus = "Farm buffs off",
@@ -227,6 +227,7 @@ function Suite.Move(Self, Point, Face, Target, UndergroundDepth)
 	if UndergroundDepth then
 		if not Travel.Underground or Travel.Target ~= Target or not Target and (Point - Travel.Point).Magnitude > 1 then
 			local Ground = Self:GroundY(Root.Position, Root.Position.Y + math.max(Travel.Depth or 0, UndergroundDepth)) or Root.Position.Y
+			Travel.ProbeTop = math.max(Travel.ProbeTop or Ground, Ground)
 			Travel.CruiseY = math.min(Root.Position.Y, Point.Y, Ground - 6.5)
 			Travel.Stage = "Down"
 			Travel.ProbeAt = nil
@@ -238,6 +239,7 @@ function Suite.Move(Self, Point, Face, Target, UndergroundDepth)
 	Travel.Underground = UndergroundDepth ~= nil
 	local Ground = Target and Self.Mobs[Target] and Self.Mobs[Target].Ground
 	Travel.Surface = Ground and Ground.Y or Point.Y + (UndergroundDepth or 0)
+	Travel.ProbeTop = math.max(Travel.ProbeTop or Travel.Surface, Travel.Surface)
 	Self.Travel.Point, Self.Travel.Face, Self.Travel.Target = Point, Face, Target
 end
 
@@ -327,6 +329,28 @@ function Suite.FarmPosition(Self, Target)
 	return Position, Bottom.Y - Position.Y, TargetRoot, Bottom
 end
 
+function Suite.TravelGround(Self, Point, Reference)
+	local Travel = Self.Travel
+	local Ground = Self:GroundY(Point, Reference, 0.5)
+	local Top = math.max(Reference, Travel.ProbeTop or Reference)
+	if not Ground and Top > Reference + 0.5 then Ground = Self:GroundY(Point, Top, 0.5) end
+	if not Ground and (not Travel.RecoverAt or os.clock() >= Travel.RecoverAt) then
+		Travel.RecoverAt = os.clock() + 0.5
+		for _, Lift in {32, 128, 512, 2048} do
+			Ground = Self:GroundY(Point, Top + Lift, 0.5)
+			if Ground then break end
+		end
+	end
+	if Ground then Travel.ProbeTop = math.max(Travel.ProbeTop or Ground, Ground) end
+	return Ground
+end
+
+function Suite.TravelInfo(Self)
+	local Travel = Self.Travel
+	if not Travel then return "Travel idle" end
+	return string.format("Travel: %s · %s · %.0f studs left\nY %.1f → %.1f · probe %.1f", Travel.Reason or "Moving", Travel.Stage or "Direct", (Travel.Point - Travel.Root.Position).Magnitude, Travel.Root.Position.Y, Travel.Point.Y, Travel.ProbeTop or Travel.Root.Position.Y)
+end
+
 function Suite.StepTravel(Self, Delta)
 	local Travel = Self.Travel
 	if not Travel then return end
@@ -337,6 +361,7 @@ function Suite.StepTravel(Self, Delta)
 		if Point then
 			Travel.Point, Travel.Depth, Travel.Face, Travel.Below = Point, Depth, Face, true
 			Travel.Surface = Self.Mobs[Travel.Target].Ground.Y
+			Travel.ProbeTop = math.max(Travel.ProbeTop or Travel.Surface, Travel.Surface)
 		else
 			Travel.Target, Self.FarmTarget = nil, nil
 			Travel.Point, Travel.Face = Travel.Root.Position, nil
@@ -350,7 +375,8 @@ function Suite.StepTravel(Self, Delta)
 	end
 	Travel.Humanoid.AutoRotate = false
 	Travel.Root.AssemblyLinearVelocity, Travel.Root.AssemblyAngularVelocity = Vector3.zero, Vector3.zero
-	if not Self:CanAct() then return end
+	if not Self:CanAct() then Travel.Reason = Self.Native.State.Has(Player.Character, "Stunned") and "Stunned" or "Dodge cooldown"; return end
+	Travel.Reason = nil
 	local Goal = Travel.Point
 	local Clearance = math.max(Travel.Target and 0 or 6.5, Self:Cover())
 	if Travel.Underground then
@@ -361,11 +387,11 @@ function Suite.StepTravel(Self, Delta)
 			local Reference = math.max(Travel.Root.Position.Y + (Travel.Depth or 0), Travel.Surface)
 			local Ahead = Travel.Root.Position
 			if Horizontal > 0.05 then Ahead += Offset.Unit * math.min(Horizontal, Self.Settings.TravelSpeed * 0.25 + 4) end
-			Travel.GroundY = Self:GroundY(Travel.Root.Position, Reference, 0.5)
-			Travel.AheadY = Self:GroundY(Ahead, Reference, 0.5)
+			Travel.GroundY = Self:TravelGround(Travel.Root.Position, Reference)
+			Travel.AheadY = Self:TravelGround(Ahead, Reference)
 			Travel.GoalY = Self:GroundY(Goal, Travel.Surface, 0.5)
 		end
-		if not Travel.GoalY and Horizontal < 128 then Self:Stream(Goal + Vector3.new(0, Travel.Depth or 0, 0)) end
+		if not Travel.GoalY and Horizontal < 128 then Self:Stream(Vector3.new(Goal.X, Travel.Surface, Goal.Z)) end
 		if Travel.GoalY then Goal = Vector3.new(Goal.X, math.min(Goal.Y, Travel.GoalY - Clearance), Goal.Z) else Goal = Vector3.new(Goal.X, math.min(Goal.Y, Travel.Root.Position.Y, Travel.CruiseY), Goal.Z) end
 		local Following = Travel.Target ~= nil and Horizontal <= 4
 		local Ceiling = math.min(Travel.GroundY or math.huge, Travel.AheadY or math.huge) - math.max(Clearance, Following and 0 or 6.5)
@@ -379,6 +405,7 @@ function Suite.StepTravel(Self, Delta)
 	end
 	local Offset = Goal - Travel.Root.Position
 	local Distance = Offset.Magnitude
+	if Distance <= 0.05 then Travel.Reason = "Holding position" end
 	local Position = Travel.Root.Position
 	if Distance > 0.05 then Position += Offset.Unit * math.min(Distance, Self.Settings.TravelSpeed * math.min(Delta, 0.1)) end
 	if Travel.Underground then
@@ -387,9 +414,16 @@ function Suite.StepTravel(Self, Delta)
 			local Steps = math.ceil(Horizontal / 4)
 			for Index = 1, Steps do
 				local Sample = Travel.Root.Position:Lerp(Position, Index / Steps)
-				local Ground = Self:GroundY(Sample, math.max(Travel.Root.Position.Y + (Travel.Depth or 0), Sample.Y, Travel.Surface), 0.5)
+				local Ground = Self:TravelGround(Sample, math.max(Travel.Root.Position.Y + (Travel.Depth or 0), Sample.Y, Travel.Surface))
 				if not Ground or Sample.Y > Ground - Clearance then
-					if not Ground then Self:Stream(Sample + Vector3.new(0, Travel.Depth or 0, 0)) else Travel.CruiseY = math.min(Travel.CruiseY, Ground - Clearance); Travel.Stage = "Down" end
+					if not Ground then
+						Travel.Reason = "Waiting for map terrain"
+						Self:Stream(Vector3.new(Sample.X, Travel.ProbeTop, Sample.Z))
+					else
+						Travel.Reason = "Descending below terrain"
+						Travel.CruiseY = math.min(Travel.CruiseY, Ground - Clearance)
+						Travel.Stage = "Down"
+					end
 					Position = Travel.Root.Position
 					if Ground then Position -= Vector3.new(0, math.min(math.max(0, Position.Y - Travel.CruiseY), Self.Settings.TravelSpeed * math.min(Delta, 0.1)), 0) end
 					break
@@ -1111,7 +1145,7 @@ Suite.Controls.TravelSpeed = Main:Slider("Travel speed (studs/sec)", {location =
 Main:Label("S-rank quests first; takes up to 3 for the same enemy. Depth measures below the hitbox bottom. Skips enemies without a covered, reachable position. Inventory stays usable while farming.", {height = 85, textSize = 11})
 Suite.Labels.Combat = Main:Label(Suite.CombatStatus, {height = 45, textSize = 11})
 Suite.Labels.Speed = Main:Label("Attack rate: waiting for attacks", {height = 65, textSize = 11})
-Suite.Labels.Farm = Main:Label(Suite.FarmStatus, {height = 65, textSize = 11})
+Suite.Labels.Farm = Main:Label(Suite.FarmStatus, {height = 100, textSize = 11})
 Tests:Section("Ranged attack speed")
 Suite.Flags.RangedSpeedTest = false
 Suite.Controls.RangedSpeedTest = Tests:Toggle("Test faster ranged attacks", {location = Suite.Flags, flag = "RangedSpeedTest", default = false}, function() Suite.NextAttack = 0 end)
@@ -1126,7 +1160,7 @@ Suite.Labels.Status = Misc:Label(Suite.Status, {height = 75, textSize = 11})
 Misc:Button("Copy diagnostics", function()
 	local Character = Player.Character
 	local Timing = Suite.Timing
-	local Text = "Ascendia " .. Suite.Version .. "\n" .. Suite.Status .. "\n" .. Suite.CombatStatus .. "\n" .. Suite.FarmStatus .. "\nWeapon: " .. tostring(Suite.WeaponName) .. "\nNative swing interval: " .. tostring(Timing and Timing.Interval) .. "s; multiplier " .. Suite.Settings.SpeedMultiplier .. "x; active cadence " .. Suite:SpeedScale() .. "x\n" .. Suite.ChestStatus .. "\n" .. Suite.BuffStatus .. "\nRates (last 4s): " .. HttpService:JSONEncode(Suite:AttackRates()) .. "\nCounts: " .. HttpService:JSONEncode(Suite.Counts) .. "\nLast reply: " .. Suite.LastReply .. "\nAim: " .. HttpService:JSONEncode(Suite.LastAim or {}) .. "\nStamina: " .. tostring(Character and Character:GetAttribute("Stamina")) .. "/" .. tostring(Character and Character:GetAttribute("MaxStamina")) .. "\nFailures: " .. HttpService:JSONEncode(Suite.Failures) .. "\nHP decreases are observed replication, not attribution. Faster ranged attacks remain a test."
+	local Text = "Ascendia " .. Suite.Version .. "\n" .. Suite.Status .. "\n" .. Suite.CombatStatus .. "\n" .. Suite.FarmStatus .. "\n" .. Suite:TravelInfo() .. "\nWeapon: " .. tostring(Suite.WeaponName) .. "\nNative swing interval: " .. tostring(Timing and Timing.Interval) .. "s; multiplier " .. Suite.Settings.SpeedMultiplier .. "x; active cadence " .. Suite:SpeedScale() .. "x\n" .. Suite.ChestStatus .. "\n" .. Suite.BuffStatus .. "\nRates (last 4s): " .. HttpService:JSONEncode(Suite:AttackRates()) .. "\nCounts: " .. HttpService:JSONEncode(Suite.Counts) .. "\nLast reply: " .. Suite.LastReply .. "\nAim: " .. HttpService:JSONEncode(Suite.LastAim or {}) .. "\nStamina: " .. tostring(Character and Character:GetAttribute("Stamina")) .. "/" .. tostring(Character and Character:GetAttribute("MaxStamina")) .. "\nFailures: " .. HttpService:JSONEncode(Suite.Failures) .. "\nHP decreases are observed replication, not attribution. Faster ranged attacks remain a test."
 	if setclipboard then setclipboard(Text) else print(Text) end
 end)
 Misc:Button("Stop all", function() for Key in Suite.Flags do Suite.Controls[Key]:Set(false) end end)
@@ -1167,7 +1201,7 @@ table.insert(Suite.Connections, RunService.RenderStepped:Connect(function()
 	local Rates = Suite:AttackRates()
 	local Delay = Suite:AttackDelay()
 	Suite.Labels.Speed:Refresh(string.format("%.1fx requested · %.2fs interval\n%.1f/s sent · %.1f/s allowed · %.1f/s hit reports\nLocal gates: %d · refused: %d", Suite:SpeedScale(), Delay or 0, Rates.Sent, Rates.Allowed, Rates.Hits, Suite.Counts.LocalGates, Suite.Counts.Rejected))
-	Suite.Labels.Farm:Refresh(Suite.FarmStatus)
+	Suite.Labels.Farm:Refresh(Suite.FarmStatus .. "\n" .. Suite:TravelInfo())
 	Suite.Labels.Chests:Refresh(Suite.ChestStatus)
 	Suite.Labels.Buffs:Refresh(Suite.BuffStatus)
 	Suite.Labels.Status:Refresh(Suite.Status .. (next(Suite.Failures) and "\n" .. HttpService:JSONEncode(Suite.Failures) or ""))
