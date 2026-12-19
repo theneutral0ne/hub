@@ -9,7 +9,7 @@ while not game:IsLoaded() or not Players.LocalPlayer or not Players.LocalPlayer:
 local Player = Players.LocalPlayer
 if Environment.AscendiaSuite then Environment.AscendiaSuite:Destroy() end
 local Suite = {
-	Version = "1.1.1", Flags = {}, Settings = {Quest = "Automatic", FarmDepth = 6.5, TravelSpeed = 20, SpeedMultiplier = 1, MeleeRange = 25, Fov = 180, HeadChance = 40, AimPlayers = false},
+	Version = "1.1.2", Flags = {}, Settings = {Quest = "Automatic", FarmDepth = 6.5, TravelSpeed = 20, SpeedMultiplier = 1, MeleeRange = 25, Fov = 180, HeadChance = 40, AimPlayers = false},
 	Native = {}, Hooks = {}, Connections = {}, Attributes = {}, Mobs = {}, Controls = {}, Labels = {}, Visited = {}, QuestChoices = {}, Failures = {},
 	Counts = {UseSent = 0, Allowed = 0, Rejected = 0, FireSent = 0, HitSent = 0, HitReplies = 0, ExplicitHitAccepts = 0, HpDecreases = 0, Redirected = 0, Queries = 0, DashBypasses = 0, DashSent = 0, DashAllowed = 0, DashRejected = 0},
 	Status = "Loading native systems", CombatStatus = "Combat off", FarmStatus = "Quest farm off", LastReply = "None", NextAttack = 0, NextQuest = 0, NextEquip = 0,
@@ -45,12 +45,12 @@ function Suite.Character(Self)
 	if Root and Humanoid and Humanoid.Health > 0 then return Character, Root, Humanoid end
 end
 
-function Suite.CanAct(Self)
+function Suite.CanAct(Self, IgnoreCombatStates)
 	local Character = Self:Character()
 	if not Self.Ready or not Character or Self.Dead then return false end
 	if Player:GetAttribute("InCreator") or Player:GetAttribute("InSlotMenu") or Player:GetAttribute("ChoosingSlot") or GuiService.MenuIsOpen or Self.Native.Menu.IsOpen then return false end
 	if Character:GetAttribute("Mounted") or Character:GetAttribute("MountBusy") or Character:GetAttribute("WingFlying") then return false end
-	return not Self.Native.State.Has(Character, "Stunned") and not Self.Native.State.Has(Character, "DodgeCooldown")
+	return IgnoreCombatStates == true or not Self.Native.State.Has(Character, "Stunned") and not Self.Native.State.Has(Character, "DodgeCooldown")
 end
 
 function Suite.OwnAttribute(Self, Object, Key, Value)
@@ -216,11 +216,11 @@ function Suite.Move(Self, Point, Face, Target, UndergroundDepth)
 	end
 	local Travel = Self.Travel
 	if UndergroundDepth then
-		if not Travel.Underground or (Point - Travel.Point).Magnitude > 1 then
-			local Surface, Found = Self:GroundPoint(Root.Position + Vector3.new(0, math.max(Travel.Depth or 0, UndergroundDepth) + 4, 0))
-			local Ground = Found and Surface.Y - Humanoid.HipHeight - Root.Size.Y / 2 - 0.2 or Root.Position.Y
+		if not Travel.Underground or Travel.Target ~= Target or not Target and (Point - Travel.Point).Magnitude > 1 then
+			local Ground = Self:GroundY(Root.Position, Root.Position.Y + math.max(Travel.Depth or 0, UndergroundDepth)) or Root.Position.Y
 			Travel.CruiseY = math.min(Root.Position.Y, Point.Y, Ground - 6.5)
 			Travel.Stage = "Down"
+			Travel.ProbeAt = nil
 		end
 		Travel.Depth, Travel.Below = UndergroundDepth, true
 	else
@@ -230,18 +230,33 @@ function Suite.Move(Self, Point, Face, Target, UndergroundDepth)
 	Self.Travel.Point, Self.Travel.Face, Self.Travel.Target = Point, Face, Target
 end
 
+function Suite.Hold(Self)
+	local Character, Root = Self:Character()
+	if not Character then return end
+	local Ground = Self:GroundY(Root.Position, Root.Position.Y + (Self.Travel and Self.Travel.Depth or 0))
+	local Point = Vector3.new(Root.Position.X, Ground and math.min(Root.Position.Y, Ground - 6.5) or Root.Position.Y, Root.Position.Z)
+	Self:Move(Point, nil, nil, 6.5)
+end
+
 function Suite.FarmPosition(Self, Target)
 	local TargetRoot = Self:Hostile(Target)
 	if not TargetRoot or not Self.Profile then return end
 	local Maximum = math.max(1, Self:Reach() - 0.5)
 	local Depth = math.clamp(Self.Settings.FarmDepth, 1, Maximum)
-	return TargetRoot.Position - Vector3.new(0, Depth, 0), Depth, TargetRoot
+	local Cached = Self.TargetGround
+	if not Cached or Cached.Target ~= Target or (Cached.Point - TargetRoot.Position).Magnitude > 2 or os.clock() >= Cached.At then
+		Cached = {Target = Target, Point = TargetRoot.Position, Y = Self:GroundY(TargetRoot.Position), At = os.clock() + 0.1}
+		Self.TargetGround = Cached
+	end
+	local Position = TargetRoot.Position - Vector3.new(0, Depth, 0)
+	if Cached.Y then Position = Vector3.new(Position.X, math.min(Position.Y, Cached.Y - 1), Position.Z) end
+	return Position, TargetRoot.Position.Y - Position.Y, TargetRoot
 end
 
 function Suite.StepTravel(Self, Delta)
 	local Travel = Self.Travel
 	if not Travel then return end
-	if not Self.Flags.Quest or not Self:CanAct() or Player.Character ~= Travel.Character or not Travel.Root.Parent then Self:StopTravel(); return end
+	if not Self.Flags.Quest or not Self:CanAct(true) or Player.Character ~= Travel.Character or not Travel.Root.Parent then Self:StopTravel(); return end
 	if Travel.Target then
 		Self:Weapon()
 		local Point, Depth, TargetRoot = Self:FarmPosition(Travel.Target)
@@ -260,11 +275,40 @@ function Suite.StepTravel(Self, Delta)
 	end
 	Travel.Humanoid.AutoRotate = false
 	Travel.Root.AssemblyLinearVelocity, Travel.Root.AssemblyAngularVelocity = Vector3.zero, Vector3.zero
+	if not Self:CanAct() then return end
 	local Goal = Travel.Point
 	if Travel.Underground then
-		local Horizontal = Vector3.new(Goal.X - Travel.Root.Position.X, 0, Goal.Z - Travel.Root.Position.Z).Magnitude
+		local Offset = Vector3.new(Goal.X - Travel.Root.Position.X, 0, Goal.Z - Travel.Root.Position.Z)
+		local Horizontal = Offset.Magnitude
+		if not Travel.ProbeAt or os.clock() >= Travel.ProbeAt then
+			Travel.ProbeAt = os.clock() + 0.1
+			local Reference = math.max(Travel.Root.Position.Y + (Travel.Depth or 0), Goal.Y + (Travel.Depth or 0))
+			local Ahead = Travel.Root.Position
+			if Horizontal > 0.05 then Ahead += Offset.Unit * math.min(Horizontal, Self.Settings.TravelSpeed * 0.25 + 4) end
+			Travel.GroundY = Self:GroundY(Travel.Root.Position, Reference)
+			Travel.AheadY = Self:GroundY(Ahead, Reference)
+			Travel.GoalY = Self:GroundY(Goal, Reference)
+		end
+		if not Travel.GoalY and Horizontal < 128 and not Self.StreamPending and (not Travel.StreamAt or os.clock() >= Travel.StreamAt) then
+			Travel.StreamAt, Self.StreamPending = os.clock() + 2, true
+			local Point = Goal + Vector3.new(0, Travel.Depth or 0, 0)
+			task.spawn(function()
+				if not Self.Dead and Self.Flags.Quest then
+					local Success, Failure = pcall(Player.RequestStreamAroundAsync, Player, Point, 1)
+					if not Success then Self.Failures.Stream = tostring(Failure) end
+				end
+				Self.StreamPending = false
+			end)
+		end
+		if Travel.GoalY then Goal = Vector3.new(Goal.X, math.min(Goal.Y, Travel.GoalY - (Travel.Target and 1 or 6.5)), Goal.Z) else Goal = Vector3.new(Goal.X, math.min(Goal.Y, Travel.Root.Position.Y, Travel.CruiseY), Goal.Z) end
+		local Following = Travel.Target ~= nil and Horizontal <= 4
+		local Ceiling = math.min(Travel.GroundY or math.huge, Travel.AheadY or math.huge) - (Following and 1 or 6.5)
+		if Horizontal > 0.05 and (Travel.Root.Position.Y > Ceiling + 0.05 or Travel.Stage == "Up" and not Following) then
+			Travel.CruiseY = math.min(Travel.CruiseY, Goal.Y, Ceiling)
+			Travel.Stage = "Down"
+		end
 		if Travel.Stage == "Down" and Travel.Root.Position.Y <= Travel.CruiseY + 0.05 then Travel.Stage = "Across" end
-		if Travel.Stage == "Across" and Horizontal <= 0.05 then Travel.Stage = "Up" end
+		if Travel.Stage == "Across" and Horizontal <= 0.05 and Travel.GoalY then Travel.Stage = "Up" end
 		if Travel.Stage == "Down" then Goal = Vector3.new(Travel.Root.Position.X, Travel.CruiseY, Travel.Root.Position.Z) elseif Travel.Stage == "Across" then Goal = Vector3.new(Goal.X, Travel.CruiseY, Goal.Z) end
 	end
 	local Offset = Goal - Travel.Root.Position
@@ -296,19 +340,28 @@ function Suite.StepTravel(Self, Delta)
 	Travel.Root.CFrame = Frame
 end
 
+function Suite.GroundY(Self, Point, Reference)
+	local Character = Player.Character
+	local Vfx = workspace:FindFirstChild("ClientVFX")
+	if not Self.GroundParams or Self.GroundCharacter ~= Character or Self.GroundAlive ~= Self.Alive or Self.GroundVfx ~= Vfx then
+		Self.GroundCharacter, Self.GroundAlive, Self.GroundVfx = Character, Self.Alive, Vfx
+		local Ignore = {}
+		for _, Object in {Character, Self.Alive, Vfx} do if Object then table.insert(Ignore, Object) end end
+		Self.GroundParams = RaycastParams.new()
+		Self.GroundParams.FilterType = Enum.RaycastFilterType.Exclude
+		Self.GroundParams.FilterDescendantsInstances = Ignore
+		Self.GroundParams.RespectCanCollide = true
+	end
+	local Origin = Vector3.new(Point.X, math.max(Point.Y, Reference or Point.Y) + 128, Point.Z)
+	local Hit = workspace:Raycast(Origin, Vector3.new(0, -4096, 0), Self.GroundParams)
+	return Hit and Hit.Position.Y
+end
+
 function Suite.GroundPoint(Self, Point)
 	local Character, Root, Humanoid = Self:Character()
 	if not Character then return Point end
-	local Params = RaycastParams.new()
-	Params.FilterType = Enum.RaycastFilterType.Exclude
-	local Ignore = {Character}
-	if Self.Alive then table.insert(Ignore, Self.Alive) end
-	local Vfx = workspace:FindFirstChild("ClientVFX")
-	if Vfx then table.insert(Ignore, Vfx) end
-	Params.FilterDescendantsInstances = Ignore
-	Params.RespectCanCollide = true
-	local Hit = workspace:Raycast(Point + Vector3.new(0, 15, 0), Vector3.new(0, -60, 0), Params)
-	return Hit and Hit.Position + Vector3.new(0, Humanoid.HipHeight + Root.Size.Y / 2 + 0.2, 0) or Point, Hit ~= nil
+	local Ground = Self:GroundY(Point)
+	return Ground and Vector3.new(Point.X, Ground + Humanoid.HipHeight + Root.Size.Y / 2 + 0.2, Point.Z) or Point, Ground ~= nil
 end
 
 function Suite.Predict(Self, Origin, Position, Velocity, Speed, Gravity, Range)
@@ -640,16 +693,17 @@ end
 
 function Suite.QuestStep(Self)
 	Self.FarmTarget, Self.FarmMob = nil, nil
-	if not Self.Flags.Quest or not Self:CanAct() then Self:StopTravel(); Self.FarmStatus = Self.Flags.Quest and "Quest farm paused: character or menu state" or "Quest farm off"; return end
+	if not Self.Flags.Quest or not Self:CanAct(true) then Self:StopTravel(); Self.FarmStatus = Self.Flags.Quest and "Quest farm paused: character or menu state" or "Quest farm off"; return end
+	if not Self:CanAct() then Self:Hold(); Self.FarmStatus = "Holding underground while combat is disabled"; return end
 	local Character, Root = Self:Character()
-	if not Self.Profile then Self:StopTravel(); Self.FarmStatus = "Equip a weapon for quest farming"; return end
+	if not Self.Profile then Self:Hold(); Self.FarmStatus = "Equip a weapon for quest farming"; return end
 	local Data = Player:FindFirstChild("Data")
 	local Progression = Data and Data:FindFirstChild("Progression")
 	local LevelValue = Progression and Progression:FindFirstChild("Level")
 	local Folder = Data and Data:FindFirstChild("Quests")
 	local Active = Folder and Folder:FindFirstChild("Active")
 	local Taken = Folder and Folder:FindFirstChild("Taken")
-	if not Active or not Taken or not LevelValue then Self:StopTravel(); Self.FarmStatus = "Waiting for replicated quest data"; return end
+	if not Active or not Taken or not LevelValue then Self:Hold(); Self.FarmStatus = "Waiting for replicated quest data"; return end
 	local Quests = Self.Native.Quests
 	local Selected = Self.Settings.Quest ~= "Automatic" and Self.QuestChoices[Self.Settings.Quest] or nil
 	local QuestId, Definition, BoardPoint
@@ -685,15 +739,15 @@ function Suite.QuestStep(Self)
 				end
 			end
 		end
-		if not QuestId then Self:StopTravel(); Self.FarmStatus = "No eligible offered combat quest · refresh in " .. math.ceil(Quests.SecondsLeft(workspace:GetServerTimeNow())) .. "s"; return end
-		if ActiveCount >= Quests.MaxActive then Self:StopTravel(); Self.FarmStatus = "Quest slots full · finish or abandon a quest manually"; return end
+		if not QuestId then Self:Hold(); Self.FarmStatus = "No eligible offered combat quest · refresh in " .. math.ceil(Quests.SecondsLeft(workspace:GetServerTimeNow())) .. "s"; return end
+		if ActiveCount >= Quests.MaxActive then Self:Hold(); Self.FarmStatus = "Quest slots full · finish or abandon a quest manually"; return end
 		local Nearest, Distance = Quests.NearestBoard(Root.Position)
 		local CloseBoard = Nearest and Boards[Nearest]
 		local OfferedHere = Nearest and table.find(Quests.Offers(Window, Nearest), QuestId)
 		local InRange = CloseBoard and CloseBoard:FindFirstChildWhichIsA("BasePart", true) and OfferedHere and Distance <= Quests.BoardReach - 1
 		local Depth = math.max(1, Quests.BoardReach - 2)
 		local Goal = InRange and Root.Position or BoardPoint - Vector3.new(0, Depth, 0)
-		Self:Move(Goal, BoardPoint, nil, not InRange and Depth or nil)
+		Self:Move(Goal, BoardPoint, nil, Depth)
 		Self.FarmStatus = InRange and "At quest board range: " .. Definition.Name or "Going below quest board: " .. Definition.Name
 		if InRange and not Self.QuestPending and os.clock() >= Self.NextQuest then
 			local Pending = {Id = QuestId, At = os.clock()}
@@ -720,7 +774,7 @@ function Suite.QuestStep(Self)
 	if Target then
 		Self.FarmTarget = Target
 		local Goal, Depth, TargetRoot = Self:FarmPosition(Target)
-		Self:Move(Goal, TargetRoot.Position, Target)
+		Self:Move(Goal, TargetRoot.Position, Target, Depth)
 		local Entry = Active:FindFirstChild(QuestId)
 		Self.FarmStatus = Definition.Name .. " · " .. tostring(Entry and Entry.Value or 0) .. "/" .. Definition.Objective.Count .. string.format(" · %.1f studs below", Depth)
 		return
@@ -735,12 +789,13 @@ function Suite.QuestStep(Self)
 		end
 	end
 	if Area then
-		local Point = Self:GroundPoint(Area.Value)
-		Self:Move(Point)
-		if (Point - Root.Position).Magnitude < 8 then Self.Visited[Area] = os.clock() end
-		Self.FarmStatus = "Searching " .. Mob .. " spawn area"
+		local Ground = Self:GroundY(Area.Value)
+		local Point = Vector3.new(Area.Value.X, (Ground or Area.Value.Y) - 6.5, Area.Value.Z)
+		Self:Move(Point, nil, nil, 6.5)
+		if Ground and (Point - Root.Position).Magnitude < 8 then Self.Visited[Area] = os.clock() end
+		Self.FarmStatus = (Ground and "Searching " or "Loading terrain for ") .. Mob .. " spawn area"
 	else
-		Self:StopTravel()
+		Self:Hold()
 		Self.FarmStatus = "Waiting for " .. Mob .. " respawns or replicated spawn areas"
 	end
 end
@@ -796,7 +851,7 @@ Suite.Controls.QuestChoice = Main:Dropdown("Quest", {flag = "QuestChoice", list 
 end)
 Suite.Controls.FarmDepth = Main:Slider("Farm depth (studs)", {location = Suite.Settings, flag = "FarmDepth", default = Suite.Settings.FarmDepth, min = 1, max = 50, precise = true, step = 0.5, decimals = 1}, function() Suite.SaveAt = os.clock() + 0.5 end)
 Suite.Controls.TravelSpeed = Main:Slider("Travel speed (studs/sec)", {location = Suite.Settings, flag = "TravelSpeed", default = Suite.Settings.TravelSpeed, min = 5, max = 50, precise = true, step = 1, decimals = 0}, function() Suite.SaveAt = os.clock() + 0.5 end)
-Main:Label("Farms below enemies with float/noclip. Depth is capped to weapon reach; ranged attacks still need a clear shot. Current-floor combat quests only; existing quests are kept.", {height = 75, textSize = 11})
+Main:Label("Travels and searches underground with float/noclip. Combat depth stays below the terrain; ranged attacks still need a clear shot. Current-floor combat quests only; existing quests are kept.", {height = 85, textSize = 11})
 Suite.Labels.Combat = Main:Label(Suite.CombatStatus, {height = 45, textSize = 11})
 Suite.Labels.Farm = Main:Label(Suite.FarmStatus, {height = 65, textSize = 11})
 Tests:Section("Experimental settings")
