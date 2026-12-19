@@ -7,16 +7,18 @@ local GuiService = game:GetService("GuiService")
 local HttpService = game:GetService("HttpService")
 while not game:IsLoaded() or not Players.LocalPlayer or not Players.LocalPlayer:FindFirstChild("PlayerGui") do task.wait() end
 local Player = Players.LocalPlayer
-if Environment.AscendiaSuite then Environment.AscendiaSuite:Destroy() end
+local Previous = Environment.AscendiaSuite
+if Previous then Previous:Destroy() end
 local Suite = {
-	Version = "1.2.0", Flags = {}, Settings = {Quest = "Automatic", FarmDepth = 6.5, TravelSpeed = 20, SpeedMultiplier = 1, MeleeRange = 25, Fov = 180, HeadChance = 40, AimPlayers = false},
+	Version = "1.3.0", Flags = {}, Settings = {Quest = "Automatic", FarmDepth = 6.5, TravelSpeed = 20, SpeedMultiplier = 1, MeleeRange = 25, RangedSpeedMultiplier = 1, FarmBuffs = true},
 	Native = {}, Hooks = {}, Connections = {}, Attributes = {}, Mobs = {}, Controls = {}, Labels = {}, Visited = {}, QuestChoices = {}, Failures = {}, QuestBackoff = {}, QuestReceipts = {}, Rates = {Sent = {}, Allowed = {}, Hits = {}},
 	Counts = {UseSent = 0, Allowed = 0, Rejected = 0, FireSent = 0, HitSent = 0, HitReplies = 0, ExplicitHitAccepts = 0, HpDecreases = 0, Redirected = 0, Queries = 0, DashBypasses = 0, DashSent = 0, DashAllowed = 0, DashRejected = 0, UseAttempts = 0, LocalGates = 0},
+	Chests = {}, Buffs = Previous and Previous.Buffs or {}, ChestStatus = "Chest collection off", BuffStatus = "Farm buffs off",
 	Status = "Loading native systems", CombatStatus = "Combat off", FarmStatus = "Quest farm off", LastReply = "None", NextAttack = 0, NextQuest = 0, NextEquip = 0,
 	SettingsFile = "ascendia-settings-" .. game.PlaceId .. "-" .. Player.UserId .. ".json"
 }
 Environment.AscendiaSuite = Suite
-local Bounds = {FarmDepth = {1, 50}, TravelSpeed = {10, 250}, SpeedMultiplier = {1, 2}, MeleeRange = {5, 30}, Fov = {30, 500}, HeadChance = {0, 100}}
+local Bounds = {FarmDepth = {1, 50}, TravelSpeed = {10, 250}, SpeedMultiplier = {1, 2}, MeleeRange = {5, 30}, RangedSpeedMultiplier = {1, 3}}
 if type(readfile) == "function" then
 	local Success, Text = pcall(readfile, Suite.SettingsFile)
 	if Success then
@@ -49,7 +51,7 @@ function Suite.CanAct(Self, IgnoreCombatStates)
 	local Character = Self:Character()
 	if not Self.Ready or not Character or Self.Dead then return false end
 	if Player:GetAttribute("InCreator") or Player:GetAttribute("InSlotMenu") or Player:GetAttribute("ChoosingSlot") or GuiService.MenuIsOpen then return false end
-	if Self.Native.Menu.IsOpen and not (Self.Flags.Quest and Player:GetAttribute("MenuTab") == "Inventory") then return false end
+	if Self.Native.Menu.IsOpen and not ((Self.Flags.Quest or Self.Flags.Chests) and Player:GetAttribute("MenuTab") == "Inventory") then return false end
 	if Character:GetAttribute("Mounted") or Character:GetAttribute("MountBusy") or Character:GetAttribute("WingFlying") then return false end
 	return IgnoreCombatStates == true or not Self.Native.State.Has(Character, "Stunned") and not Self.Native.State.Has(Character, "DodgeCooldown")
 end
@@ -79,12 +81,12 @@ function Suite.RestoreAttribute(Self, Object, Key)
 end
 
 function Suite.UpdateOwnership(Self)
-	local Automatic = Self.Flags.Aura or Self.Flags.Quest or Self.Flags.Ranged
+	local Automatic = Self.Flags.Aura or Self.Flags.Quest
 	for _, Key in {"AutoM1", "AutoSkills"} do
 		if Automatic then Self:OwnAttribute(Player, Key, false) else Self:RestoreAttribute(Player, Key) end
 	end
 	local Delay = Self:AttackDelay()
-	if Automatic and Self.Settings.SpeedMultiplier > 1 and Delay then
+	if Automatic and Self:SpeedScale() > 1 and Delay then
 		Self:OwnAttribute(Player, "DebugNoCooldowns", true)
 		Self:OwnAttribute(Player, "DebugAttackSpeed", Delay)
 		if Self.LastAttackAt then Self.NextAttack = Self.LastAttackAt + Delay end
@@ -96,7 +98,18 @@ end
 
 function Suite.Destroy(Self)
 	if Self.Dead then return end
+	Self:BuffStep(true)
 	Self.Dead = true
+	task.spawn(function()
+		if setthreadidentity then setthreadidentity(2) end
+		for Index = 1, 100 do
+			local Pending = false
+			for _, Entry in Self.Buffs do if Entry.Owned or Entry.Pending then Pending = true; break end end
+			if not Pending or Environment.AscendiaSuite and Environment.AscendiaSuite ~= Self then return end
+			Self:BuffStep(true)
+			task.wait(0.1)
+		end
+	end)
 	Self:Save()
 	Self:StopTravel()
 	for _, Connection in Self.Connections do Connection:Disconnect() end
@@ -118,17 +131,12 @@ function Suite.Track(Self, Object)
 	if Object:IsA("Model") and not Self.Mobs[Object] then Self.Mobs[Object] = {} end
 end
 
-function Suite.Hostile(Self, Model, AllowPlayers)
+function Suite.Hostile(Self, Model)
 	if not Model or not Model.Parent or not Model:IsA("Model") or Model == Player.Character then return end
-	local Other = Players:GetPlayerFromCharacter(Model)
-	if Other then
-		if not AllowPlayers or not Other.Neutral and not Player.Neutral and Other.Team ~= nil and Other.Team == Player.Team then return end
-	else
-		if not Self.Alive or not Model:IsDescendantOf(Self.Alive) then return end
-		if Model:GetAttribute("Summoned") or Model:GetAttribute("Summon") or Model:GetAttribute("Owner") ~= nil or Model:GetAttribute("OwnerUserId") ~= nil then return end
-		local Mobs = Self.Alive:FindFirstChild("Mobs")
-		if not Model:GetAttribute("MobType") and not (Mobs and Model:IsDescendantOf(Mobs)) or Model:GetAttribute("Friendly") or Model:GetAttribute("NonCombat") then return end
-	end
+	if Players:GetPlayerFromCharacter(Model) or not Self.Alive or not Model:IsDescendantOf(Self.Alive) then return end
+	if Model:GetAttribute("Summoned") or Model:GetAttribute("Summon") or Model:GetAttribute("Owner") ~= nil or Model:GetAttribute("OwnerUserId") ~= nil then return end
+	local Mobs = Self.Alive:FindFirstChild("Mobs")
+	if not Model:GetAttribute("MobType") and not (Mobs and Model:IsDescendantOf(Mobs)) or Model:GetAttribute("Friendly") or Model:GetAttribute("NonCombat") then return end
 	local Humanoid = Model:FindFirstChildOfClass("Humanoid")
 	local Root = Model:FindFirstChild("HumanoidRootPart")
 	if not Humanoid or Humanoid.Health <= 0 or not Root or not Root:IsA("BasePart") or (Model:GetAttribute("IFramesUntil") or 0) > workspace:GetServerTimeNow() then return end
@@ -171,7 +179,7 @@ function Suite.Closest(Self, Origin, Range, Mob, IgnoreVisibility, UndergroundOn
 		if Root and (not Mob or (Model:GetAttribute("MobType") or Model.Name) == Mob) and (not UndergroundOnly or Self:FarmPosition(Model)) then
 			local Point = Self:Contact(Model, Origin)
 			local Cost = (Point - Origin).Magnitude
-			if Cost <= Distance and (IgnoreVisibility or not Self.Profile or not Self.Profile.Projectile or Self:Visible(Origin, Root)) then Target, Distance = Model, Cost end
+			if Cost <= Distance and (IgnoreVisibility or not Self.Profile or Self.Profile.Projectile and Self:Visible(Origin, Root) or not Self.Profile.Projectile and Self:ClearPath(Model, Origin)) then Target, Distance = Model, Cost end
 		end
 	end
 	return Target, Distance
@@ -228,6 +236,8 @@ function Suite.Move(Self, Point, Face, Target, UndergroundDepth)
 		Travel.CruiseY, Travel.Stage = nil, nil
 	end
 	Travel.Underground = UndergroundDepth ~= nil
+	local Ground = Target and Self.Mobs[Target] and Self.Mobs[Target].Ground
+	Travel.Surface = Ground and Ground.Y or Point.Y + (UndergroundDepth or 0)
 	Self.Travel.Point, Self.Travel.Face, Self.Travel.Target = Point, Face, Target
 end
 
@@ -255,7 +265,7 @@ function Suite.Stream(Self, Point)
 	if Self.StreamPending or Self.StreamAt and os.clock() < Self.StreamAt then return end
 	Self.StreamAt, Self.StreamPending = os.clock() + 2, true
 	task.spawn(function()
-		if not Self.Dead and Self.Flags.Quest then
+		if not Self.Dead and (Self.Flags.Quest or Self.ChestTarget) then
 			local Success, Failure = pcall(Player.RequestStreamAroundAsync, Player, Point, 1)
 			Self.Failures.Stream = not Success and tostring(Failure) or nil
 		end
@@ -275,7 +285,10 @@ function Suite.FarmPosition(Self, Target)
 	local Cached = Record.Ground
 	if not Cached or (Cached.Point - Bottom).Magnitude > 2 or os.clock() >= Cached.At then
 		local Ground = Self:GroundY(Bottom, nil, 0.5)
-		if not Ground then Ground = Self:GroundY(Bottom) end
+		if not Ground or Ground < Bottom.Y and math.abs(Box.CFrame.UpVector.Y) < 0.99 then
+			local CenterGround = Self:GroundY(Box.Position, nil, 0.5)
+			if CenterGround and (not Ground or CenterGround > Bottom.Y) then Ground = CenterGround end
+		end
 		Cached = {Point = Bottom, Y = Ground, At = os.clock() + 0.1}
 		Record.Ground = Cached
 	end
@@ -283,6 +296,8 @@ function Suite.FarmPosition(Self, Target)
 	local Clearance = Self:Cover()
 	local Limit = math.max(0.5, Self:Reach() - 0.5)
 	local Depth = math.clamp(Self.Settings.FarmDepth, 1, math.max(1, Limit))
+	local Guide = Record.Guide
+	if Guide and os.clock() < Guide.At and (Guide.Bottom - Bottom).Magnitude < 0.25 and Guide.Setting == Self.Settings.FarmDepth and Guide.Range == Limit and Guide.Ground == Cached.Y and Guide.Cover == Clearance then return Guide.Position, Guide.Depth or Guide.Reason, TargetRoot, Bottom end
 	local Position = Vector3.new(Bottom.X, math.min(Bottom.Y - Depth, Cached.Y - Clearance), Bottom.Z)
 	if (Self:Contact(Target, Position) - Position).Magnitude > Limit then
 		local Near = Vector3.new(Bottom.X, math.min(Bottom.Y - 1, Cached.Y - Clearance), Bottom.Z)
@@ -295,18 +310,33 @@ function Suite.FarmPosition(Self, Target)
 		end
 		Position = Vector3.new(Bottom.X, math.min(Bottom.Y - Low, Cached.Y - Clearance), Bottom.Z)
 	end
+	if not Self:ClearPath(Target, Position) then
+		local Near = Vector3.new(Bottom.X, math.min(Bottom.Y - 1, Cached.Y - Clearance), Bottom.Z)
+		if not Self:ClearPath(Target, Near) then
+			Record.Guide = {At = os.clock() + 0.2, Bottom = Bottom, Setting = Self.Settings.FarmDepth, Range = Limit, Ground = Cached.Y, Cover = Clearance, Reason = "Intervening geometry blocks the covered position"}
+			return nil, Record.Guide.Reason
+		end
+		local Low, High = Near.Y, Position.Y
+		for Index = 1, 8 do
+			local Middle = (Low + High) / 2
+			if Self:ClearPath(Target, Vector3.new(Bottom.X, Middle, Bottom.Z)) then Low = Middle else High = Middle end
+		end
+		Position = Vector3.new(Bottom.X, Low, Bottom.Z)
+	end
+	Record.Guide = {At = os.clock() + 0.2, Bottom = Bottom, Setting = Self.Settings.FarmDepth, Range = Limit, Ground = Cached.Y, Cover = Clearance, Position = Position, Depth = Bottom.Y - Position.Y}
 	return Position, Bottom.Y - Position.Y, TargetRoot, Bottom
 end
 
 function Suite.StepTravel(Self, Delta)
 	local Travel = Self.Travel
 	if not Travel then return end
-	if not Self.Flags.Quest or not Self:CanAct(true) or Player.Character ~= Travel.Character or not Travel.Root.Parent then Self:StopTravel(); return end
+	if not (Self.Flags.Quest or Self.Flags.Chests and Self.ChestTarget) or not Self:CanAct(true) or Player.Character ~= Travel.Character or not Travel.Root.Parent then Self:StopTravel(); return end
 	if Travel.Target then
 		Self:Weapon()
 		local Point, Depth, TargetRoot, Face = Self:FarmPosition(Travel.Target)
 		if Point then
 			Travel.Point, Travel.Depth, Travel.Face, Travel.Below = Point, Depth, Face, true
+			Travel.Surface = Self.Mobs[Travel.Target].Ground.Y
 		else
 			Travel.Target, Self.FarmTarget = nil, nil
 			Travel.Point, Travel.Face = Travel.Root.Position, nil
@@ -328,12 +358,12 @@ function Suite.StepTravel(Self, Delta)
 		local Horizontal = Offset.Magnitude
 		if not Travel.ProbeAt or os.clock() >= Travel.ProbeAt then
 			Travel.ProbeAt = os.clock() + 0.1
-			local Reference = math.max(Travel.Root.Position.Y + (Travel.Depth or 0), Goal.Y + (Travel.Depth or 0))
+			local Reference = math.max(Travel.Root.Position.Y + (Travel.Depth or 0), Travel.Surface)
 			local Ahead = Travel.Root.Position
 			if Horizontal > 0.05 then Ahead += Offset.Unit * math.min(Horizontal, Self.Settings.TravelSpeed * 0.25 + 4) end
-			Travel.GroundY = Self:GroundY(Travel.Root.Position, Reference)
-			Travel.AheadY = Self:GroundY(Ahead, Reference)
-			Travel.GoalY = Self:GroundY(Goal, Reference)
+			Travel.GroundY = Self:GroundY(Travel.Root.Position, Reference, 0.5)
+			Travel.AheadY = Self:GroundY(Ahead, Reference, 0.5)
+			Travel.GoalY = Self:GroundY(Goal, Travel.Surface, 0.5)
 		end
 		if not Travel.GoalY and Horizontal < 128 then Self:Stream(Goal + Vector3.new(0, Travel.Depth or 0, 0)) end
 		if Travel.GoalY then Goal = Vector3.new(Goal.X, math.min(Goal.Y, Travel.GoalY - Clearance), Goal.Z) else Goal = Vector3.new(Goal.X, math.min(Goal.Y, Travel.Root.Position.Y, Travel.CruiseY), Goal.Z) end
@@ -357,7 +387,7 @@ function Suite.StepTravel(Self, Delta)
 			local Steps = math.ceil(Horizontal / 4)
 			for Index = 1, Steps do
 				local Sample = Travel.Root.Position:Lerp(Position, Index / Steps)
-				local Ground = Self:GroundY(Sample, math.max(Travel.Root.Position.Y, Sample.Y) + (Travel.Depth or 0))
+				local Ground = Self:GroundY(Sample, math.max(Travel.Root.Position.Y + (Travel.Depth or 0), Sample.Y, Travel.Surface), 0.5)
 				if not Ground or Sample.Y > Ground - Clearance then
 					if not Ground then Self:Stream(Sample + Vector3.new(0, Travel.Depth or 0, 0)) else Travel.CruiseY = math.min(Travel.CruiseY, Ground - Clearance); Travel.Stage = "Down" end
 					Position = Travel.Root.Position
@@ -392,14 +422,23 @@ function Suite.StepTravel(Self, Delta)
 	Travel.Root.CFrame = Frame
 end
 
-function Suite.GroundY(Self, Point, Reference, Lift)
+function Suite.MapCast(Self, Origin, Direction)
 	if not Self.GroundParams or os.clock() >= Self.GroundParamsAt then
 		Self.GroundParams = Self.Native.Ground.Params()
 		Self.GroundParams.RespectCanCollide = true
 		Self.GroundParamsAt = os.clock() + 1
 	end
+	return workspace:Raycast(Origin, Direction, Self.GroundParams)
+end
+
+function Suite.ClearPath(Self, Target, Origin)
+	local Point = Self:Contact(Target, Origin)
+	return Point ~= nil and Self:MapCast(Origin, Point - Origin) == nil
+end
+
+function Suite.GroundY(Self, Point, Reference, Lift)
 	local Origin = Vector3.new(Point.X, math.max(Point.Y, Reference or Point.Y) + (Lift or 128), Point.Z)
-	local Hit = workspace:Raycast(Origin, Vector3.new(0, -4096, 0), Self.GroundParams)
+	local Hit = Self:MapCast(Origin, Vector3.new(0, -4096, 0))
 	return Hit and Hit.Position.Y
 end
 
@@ -437,48 +476,12 @@ function Suite.Predict(Self, Origin, Position, Velocity, Speed, Gravity, Range)
 	end
 end
 
-function Suite.AimPart(Self, Model, Origin, UseFov)
-	local Root = Self:Hostile(Model, Self.Settings.AimPlayers)
-	if not Root then return end
-	local Head = Model:FindFirstChild("Head", true)
-	local Parts = {}
-	for _, Name in {"UpperTorso", "Torso", "LowerTorso", "LeftUpperArm", "RightUpperArm", "LeftUpperLeg", "RightUpperLeg", "HumanoidRootPart"} do
+function Suite.AimPart(Self, Model, Origin)
+	if not Self:Hostile(Model) then return end
+	for _, Name in {"Head", "UpperTorso", "Torso", "LowerTorso", "HumanoidRootPart", "LeftUpperArm", "RightUpperArm", "LeftUpperLeg", "RightUpperLeg"} do
 		local Part = Model:FindFirstChild(Name, true)
-		if Part and Part:IsA("BasePart") then table.insert(Parts, Part) end
+		if Part and Part:IsA("BasePart") and Self:Visible(Origin, Part) then return Part end
 	end
-	local Camera = workspace.CurrentCamera
-	local Mouse = UserInputService:GetMouseLocation()
-	local function Eligible(Part)
-		if not Part or not Part:IsA("BasePart") or not Self:Visible(Origin, Part) then return false end
-		if not UseFov then return true end
-		local Screen, Visible = Camera:WorldToViewportPoint(Part.Position)
-		return Visible and (Vector2.new(Screen.X, Screen.Y) - Mouse).Magnitude <= Self.Settings.Fov
-	end
-	if Eligible(Head) and math.random(1, 100) <= Self.Settings.HeadChance then return Head end
-	local VisibleParts = {}
-	for _, Part in Parts do if Eligible(Part) then table.insert(VisibleParts, Part) end end
-	if #VisibleParts > 0 then return VisibleParts[math.random(1, #VisibleParts)] end
-	if Eligible(Head) then return Head end
-end
-
-function Suite.AimSelection(Self, Origin, Range)
-	local Best, Cost
-	local Models = {}
-	for Model in Self.Mobs do table.insert(Models, Model) end
-	if Self.Settings.AimPlayers then for _, Other in Players:GetPlayers() do if Other ~= Player and Other.Character then table.insert(Models, Other.Character) end end end
-	local Mouse = UserInputService:GetMouseLocation()
-	for _, Model in Models do
-		local Root = Self:Hostile(Model, Self.Settings.AimPlayers)
-		if Root and (Root.Position - Origin).Magnitude <= Range then
-			local Part = Self:AimPart(Model, Origin, true)
-			if Part then
-				local Screen = workspace.CurrentCamera:WorldToViewportPoint(Part.Position)
-				local Distance = (Vector2.new(Screen.X, Screen.Y) - Mouse).Magnitude
-				if not Cost or Distance < Cost then Best, Cost = Part, Distance end
-			end
-		end
-	end
-	return Best
 end
 
 function Suite.Weapon(Self)
@@ -501,9 +504,14 @@ function Suite.Reach(Self)
 	if not Profile then return 0 end
 	if Profile.Projectile then
 		local Range = math.max(1, Profile.Projectile.Range or 120)
-		return Self.Flags.Ranged and Range or math.min(Range * 0.7, 110)
+		return Range
 	end
 	return math.clamp(Self.Settings.MeleeRange, 5, 30)
+end
+
+function Suite.SpeedScale(Self)
+	if Self.Profile and Self.Profile.Projectile then return Self.Flags.RangedSpeedTest and math.clamp(Self.Settings.RangedSpeedMultiplier, 1, 3) or 1 end
+	return math.clamp(Self.Settings.SpeedMultiplier, 1, 2)
 end
 
 function Suite.AttackDelay(Self)
@@ -511,7 +519,9 @@ function Suite.AttackDelay(Self)
 	if not Timing or Timing.Character ~= Player.Character or Timing.Weapon ~= Self.WeaponName then return end
 	local Flow = Player:GetAttribute("Flow") or 0
 	local Interval = Timing.Interval * math.max(1 + Timing.Flow, 0.01) / math.max(1 + Flow, 0.01)
-	return math.max(0.05, Interval / math.clamp(Self.Settings.SpeedMultiplier, 1, 2))
+	local Spine = Self.Native.SkillData.Get("SpineImplant").AttackSpeed
+	Interval *= (Timing.Spine and Spine or 1) / (Player.Character:GetAttribute("SpineImplant") == true and Spine or 1)
+	return math.max(0.05, Interval / Self:SpeedScale())
 end
 
 function Suite.AttackRates(Self)
@@ -525,13 +535,14 @@ end
 
 function Suite.Attack(Self)
 	local Character, Root, Humanoid = Self:Character()
+	if Self.ChestTarget then Self.Target = nil; Self.CombatStatus = "Collecting owned chest"; return end
 	if not Self:CanAct() then Self.Target = nil; Self.CombatStatus = "Paused: character or menu state"; return end
 	local Profile = Self:Weapon()
 	if not Profile then Self.Target = nil; Self.CombatStatus = "Equip a weapon"; return end
-	local Automatic = Self.Flags.Aura or Self.Flags.Ranged or Self.Flags.Quest
+	for _, Entry in Self.Buffs do if Entry.Character == Character and Entry.Pending then Self.CombatStatus = "Waiting for farm buff state"; return end end
+	local Automatic = Self.Flags.Aura or Self.Flags.Quest
 	if not Automatic then Self.Target = nil; Self.CombatStatus = "Combat off"; return end
-	if not Profile.Projectile and not Self.Flags.Aura and not Self.Flags.Quest then Self.Target = nil; Self.CombatStatus = "Ranged test needs a ranged weapon"; return end
-	if Self.Flags.Quest and not Self.FarmMob and not Self.Flags.Aura and not Self.Flags.Ranged then Self.Target = nil; Self.CombatStatus = "Waiting for a quest target"; return end
+	if Self.Flags.Quest and not Self.FarmMob and not Self.Flags.Aura then Self.Target = nil; Self.CombatStatus = "Waiting for a quest target"; return end
 	local Target = Self.FarmTarget and Self:Hostile(Self.FarmTarget) and Self.FarmTarget or nil
 	if Self.Flags.Quest and Self.FarmMob then
 		Target = Target or Self:Closest(Root.Position, Self:Reach(), Self.FarmMob, false, true)
@@ -543,7 +554,7 @@ function Suite.Attack(Self)
 		if (Point - Root.Position).Magnitude > Self:Reach() + 0.1 or Self.Flags.Quest and not Self:FarmPosition(Target) then Target = nil end
 	end
 	Self.Target = Target
-	if not Target then Self.CombatStatus = "No eligible enemy in equipped weapon range"; return end
+	if not Target then Self.ShotPart = nil; Self.CombatStatus = "No eligible enemy in equipped weapon range"; return end
 	if Self.Flags.Quest and (not Self.Travel or not Self.Travel.GroundY or Root.Position.Y + Self:Cover() > Self.Travel.GroundY + 0.05) then Self.CombatStatus = "Moving to a covered underground position"; return end
 	local TargetRoot, TargetHumanoid = Self:Hostile(Target)
 	if Profile.Projectile then
@@ -552,6 +563,7 @@ function Suite.Attack(Self)
 		if not Self.ShotPart then Self.CombatStatus = "Target is obstructed"; return end
 	else
 		Self.ShotPart = nil
+		if not Self:ClearPath(Target, Root.Position) then Self.CombatStatus = "Intervening floor or wall blocks the target"; return end
 	end
 	if not Self.Native.State.Has(Character, "WeaponEquipped") then
 		if os.clock() >= Self.NextEquip then Self.NextEquip = os.clock() + 1.5; Self.Native.Weapon.Equip(Self.Native.Stand.IsOut()) end
@@ -569,7 +581,7 @@ function Suite.Attack(Self)
 	end
 	Self.CombatStatus = Self.WeaponName .. " → " .. (Target:GetAttribute("MobType") or Target.Name) .. " · " .. math.floor(TargetHumanoid.Health) .. " HP"
 	if os.clock() < Self.NextAttack then return end
-	local Delay = Self.Settings.SpeedMultiplier > 1 and Self:AttackDelay() or nil
+	local Delay = Self:SpeedScale() > 1 and Self:AttackDelay() or nil
 	Delay = Delay or 0.05
 	Self.NextAttack = os.clock() + Delay
 	Self.AttackCalling = true
@@ -592,6 +604,7 @@ function Suite.Initialize(Self)
 	for Key, Module in {
 		Weapon = Controllers:WaitForChild("WeaponController", 20), Hitbox = Controllers:WaitForChild("HitboxController", 20), Menu = Controllers:WaitForChild("Menu", 20), Stand = Controllers:WaitForChild("Stand", 20),
 		Movement = Controllers:WaitForChild("MovementController", 20),
+		Skills = Controllers:WaitForChild("Skills", 20), SkillData = Data:WaitForChild("Skills", 20),
 		Ground = Modules:WaitForChild("Services", 20):WaitForChild("MapGround", 20),
 		Weapons = Data:WaitForChild("Weapons", 20), Quests = Data:WaitForChild("Quests", 20), State = Packages:WaitForChild("StateService", 20), Net = Packages:WaitForChild("NetRay", 20)
 	} do
@@ -619,11 +632,20 @@ function Suite.Initialize(Self)
 	end)
 	if Self.Settings.Quest ~= "Automatic" and not Self.QuestChoices[Self.Settings.Quest] then Self.Settings.Quest = "Automatic" end
 	Self.QuestRequest = Self.Native.Net:RegisterRequestEvent("Quests", {timeout = 8})
+	Self.ChestRequest = Self.Native.Net:RegisterRequestEvent("QuestChest", {timeout = 10})
 	if Self.Dead then return end
 	assert(Self.QuestRequest, "Quests request interface unavailable")
+	assert(Self.ChestRequest, "Chest request interface unavailable")
 	Self:InstallHooks()
+	table.insert(Self.Connections, Self.Native.Skills.Feedback:Connect(function(Id, Success, Message)
+		local Entry = Self.Buffs[Id]
+		if Entry and Entry.Pending and not Success then
+			Entry.Pending, Entry.Next = nil, os.clock() + 5
+			Self.Failures.Buffs = tostring(Message or "Buff declined")
+		elseif Entry and Entry.Pending and Success then Self.Failures.Buffs = nil end
+	end))
 	Self.Ready = true
-	Self.Status = "Native controllers ready · ranged tests remain unverified"
+	Self.Status = "Native controllers ready"
 end
 
 function Suite.InstallHooks(Self)
@@ -633,11 +655,9 @@ function Suite.InstallHooks(Self)
 		local Origin, Direction = OriginalAim(Character, Range, ...)
 		if Self.Dead or Character ~= Player.Character or not Self:CanAct() or not Self.Profile or not Self.Profile.Projectile then return Origin, Direction end
 		local Part
-		if (Self.Flags.Aura or Self.Flags.Ranged or Self.Flags.Quest) and Self.Target and Self:Hostile(Self.Target) then
+		if (Self.Flags.Aura or Self.Flags.Quest) and Self.Target and Self:Hostile(Self.Target) then
 			Part = Self.ShotPart
 			if not Part or not Part.Parent or not Part:IsDescendantOf(Self.Target) or not Self:Visible(Origin, Part) then Part = Self:AimPart(Self.Target, Origin, false) end
-		elseif Self.Flags.Silent then
-			Part = Self:AimSelection(Origin, Range)
 		end
 		if not Part or not Part.Parent then return Origin, Direction end
 		local Profile = Self.Profile.Projectile
@@ -665,7 +685,7 @@ function Suite.InstallHooks(Self)
 		local Root = Character:FindFirstChild("HumanoidRootPart")
 		local Eligible = {}
 		for _, Model in Targets do
-			if Self:Hostile(Model) and (Self:Contact(Model, Root.Position) - Root.Position).Magnitude <= Range then table.insert(Eligible, Model) end
+			if Self:Hostile(Model) and (Self:Contact(Model, Root.Position) - Root.Position).Magnitude <= Range and Self:ClearPath(Model, Root.Position) then table.insert(Eligible, Model) end
 		end
 		table.sort(Eligible, function(Left, Right)
 			if Left == Right then return false end
@@ -681,6 +701,11 @@ function Suite.InstallHooks(Self)
 	table.insert(Self.Hooks, {Object = Hitbox, Key = "Spawn", Previous = OriginalQuery, Wrapper = QueryWrapper})
 	local OriginalRequest = RequestClass.Request
 	local RequestWrapper = function(Object, Data, ...)
+		if not Self.Dead and Object.Name == "CastSkill" and type(Data) == "table" and Self.BuffCalling == Data.Action then
+			local Entry = Self.Buffs[Data.Action]
+			if Entry and Entry.Pending then Entry.Sent = true end
+			return OriginalRequest(Object, Data, ...)
+		end
 		if Self.Dead or (Object.Name ~= "WeaponRequest" and Object.Name ~= "Dodge") or type(Data) ~= "table" then return OriginalRequest(Object, Data, ...) end
 		local Action = Object.Name == "Dodge" and "Dodge" or Data.Request
 		local Started, Character, OwnCall = os.clock(), Player.Character, Self.AttackCalling == true
@@ -712,8 +737,8 @@ function Suite.InstallHooks(Self)
 						Self.Counts.Allowed += 1
 						table.insert(Self.Rates.Allowed, os.clock())
 						if Reply.weapon == Self.WeaponName and Character == Player.Character and type(Reply.attackSpeed) == "number" and Reply.attackSpeed > 0 and Reply.attackSpeed < math.huge and (not Self.Timing or Sequence >= Self.Timing.Sequence) then
-							Self.Timing = {Weapon = Reply.weapon, Character = Character, Interval = Reply.attackSpeed, Flow = Player:GetAttribute("Flow") or 0, Sequence = Sequence}
-							if OwnCall and Self.Settings.SpeedMultiplier > 1 then Self.NextAttack = Started + Self:AttackDelay() end
+							Self.Timing = {Weapon = Reply.weapon, Character = Character, Interval = Reply.attackSpeed, Flow = Player:GetAttribute("Flow") or 0, Spine = Character:GetAttribute("SpineImplant") == true, Sequence = Sequence}
+							if OwnCall and Self:SpeedScale() > 1 then Self.NextAttack = Started + Self:AttackDelay() end
 						end
 						if Reply.weapon == Self.WeaponName and type(Reply.projectileSpeed) == "number" then Self.ProjectileSpeed = Reply.projectileSpeed end
 					else
@@ -902,15 +927,133 @@ function Suite.QuestStep(Self)
 		end
 	end
 	if Area then
-		local Ground = Self:GroundY(Area.Value)
-		local Point = Vector3.new(Area.Value.X, (Ground or Area.Value.Y) - 6.5, Area.Value.Z)
-		Self:Move(Point, nil, nil, 6.5)
+		local Ground = Self:GroundY(Area.Value, nil, 0.5)
+		local Point = Vector3.new(Area.Value.X, math.min((Ground or Area.Value.Y) - 6.5, Root.Position.Y), Area.Value.Z)
+		Self:Move(Point, nil, nil, Ground and Ground - Point.Y or 6.5)
+		if Vector3.new(Area.Value.X - Root.Position.X, 0, Area.Value.Z - Root.Position.Z).Magnitude < 128 then Self:Stream(Area.Value) end
 		if Ground and (Point - Root.Position).Magnitude < 8 then Self.Visited[Area] = os.clock() end
 		Self.FarmStatus = (Ground and "Searching " or "Loading terrain for ") .. Best.Mob .. " spawn area"
 	else
 		Self:Hold()
 		Self.FarmStatus = "Waiting for safe " .. Best.Mob .. " respawns or spawn areas"
 	end
+end
+
+function Suite.ChestStep(Self)
+	local Character, Root = Self:Character()
+	if not Self.Flags.Chests or not Self:CanAct(true) then
+		if Self.ChestTarget then
+			Self.ChestTarget = nil
+			if Self.Flags.Quest and Self:CanAct(true) then Self:Hold() else Self:StopTravel() end
+		end
+		Self.ChestStatus = Self.Flags.Chests and "Chest collection paused" or "Chest collection off"
+		return false
+	end
+	local Target, Record, Distance
+	for Model, Entry in Self.Chests do
+		local Part = Model.PrimaryPart
+		if Model.Parent == Self.ChestFolder and Model:GetAttribute("OwnerUserId") == Player.UserId and type(Model:GetAttribute("ChestId")) == "string" and Model:GetAttribute("OpenedAt") == nil and not Model:GetAttribute("Gone") and Part and not Entry.Accepted and (not Entry.Backoff or os.clock() >= Entry.Backoff) and (not Self.ChestPending or Self.ChestPending.Model == Model) then
+			local Cost = (Part.Position - Root.Position).Magnitude
+			if not Distance or Cost < Distance then Target, Record, Distance = Model, Entry, Cost end
+		end
+	end
+	if not Target then
+		if Self.ChestTarget then
+			Self.ChestTarget = nil
+			if Self.Flags.Quest and Self:CanAct(true) then Self:Hold() else Self:StopTravel() end
+		end
+		Self.ChestStatus = "No unclaimed owned chest is ready"
+		return false
+	end
+	Self.ChestTarget, Self.FarmTarget, Self.FarmMob, Self.Target = Target, nil, nil, nil
+	local Point = Target.PrimaryPart.Position
+	local Depth = math.min(6.5, Self.Native.Quests.ChestReach - 2)
+	local Ground = Self:GroundY(Point, nil, 0.5)
+	local Goal = Vector3.new(Point.X, math.min(Point.Y - Depth, Ground and Ground - math.max(Depth, Self:Cover()) or Root.Position.Y), Point.Z)
+	Self:Move(Goal, nil, nil, Depth)
+	Self.ChestStatus = "Approaching owned chest · " .. math.floor(Distance) .. " studs"
+	if Self.ChestPending then Self.ChestStatus = "Waiting for chest acknowledgement"; return true end
+	if not Ground then Self:Stream(Point); return true end
+	if Record.Next and os.clock() < Record.Next then return true end
+	if Distance > Self.Native.Quests.ChestReach - 1 or workspace:GetServerTimeNow() - (Target:GetAttribute("SpawnedAt") or 0) < 2 then return true end
+	local Reveal = Target:GetAttribute("RevealOnLook") == true and Target:GetAttribute("RevealedAt") == nil
+	local Id = Target:GetAttribute("ChestId")
+	local Pending = {Model = Target}
+	Self.ChestPending = Pending
+	Record.Next = os.clock() + 2
+	local Payload = {Id = Id}
+	if Reveal then Payload.Reveal = true end
+	Self.ChestStatus = Reveal and "Revealing owned chest" or "Opening owned chest"
+	Self.ChestRequest:Request(Payload):andThen(function(Reply)
+		if Self.Dead or Self.ChestPending ~= Pending then return end
+		Self.ChestPending = nil
+		if Reply and Reply.ok then
+			Self.Failures.Chest = nil
+			if not Reveal then Record.Accepted = true; Self.Counts.ChestsOpened = (Self.Counts.ChestsOpened or 0) + 1 end
+		else
+			Record.Backoff = os.clock() + 5
+			Self.Failures.Chest = tostring(Reply and Reply.message or "Chest opening declined")
+		end
+	end, function(Failure)
+		if Self.ChestPending == Pending then Self.ChestPending = nil end
+		if not Self.Dead then Record.Backoff = os.clock() + 5; Self.Failures.Chest = tostring(Failure) end
+	end)
+	return true
+end
+
+function Suite.BuffStep(Self, Stopping)
+	local Character, Root, Humanoid = Self:Character()
+	if not Self.Ready or not Character then return end
+	local Skills, Data = Self.Native.Skills, Self.Native.SkillData
+	local TargetRoot, TargetHumanoid = Self:Hostile(Self.FarmTarget)
+	local Combat = not Stopping and Self.Flags.Quest and Self.Settings.FarmBuffs and not Self.ChestTarget and Self:CanAct() and TargetRoot and TargetHumanoid.Health > 1 and Self.Travel and Self.Travel.GroundY and Root.Position.Y + Self:Cover() <= Self.Travel.GroundY + 0.05 and (Self:Contact(Self.FarmTarget, Root.Position) - Root.Position).Magnitude <= Self:Reach()
+	if Combat then Self.BuffCombatAt = os.clock() end
+	local Status = {}
+	for _, Id in {"KarmaAwakening", "SpineImplant"} do
+		local Definition = Data.Get(Id)
+		local Entry = Self.Buffs[Id]
+		if not Entry or Entry.Character ~= Character then Entry = {Character = Character, Next = 0}; Self.Buffs[Id] = Entry end
+		local Active = Character:GetAttribute(Definition.ToggleAttribute) == true
+		if Entry.Pending then
+			if Active == Entry.Pending.On then
+				Entry.Owned = Entry.Pending.On
+				if not Entry.Pending.On then Entry.Next = math.max(Entry.Next, os.clock() + 8) end
+				Entry.Pending = nil
+			elseif os.clock() >= Entry.Pending.Until then
+				Entry.Pending, Entry.Next = nil, os.clock() + 8
+			end
+		end
+		if Entry.Owned and not Active and not Entry.Pending then Entry.Owned, Entry.Next = false, os.clock() + 8 end
+		local Desired = Active
+		local Health = Humanoid.Health / math.max(1, Humanoid.MaxHealth)
+		local Stamina = (Character:GetAttribute("Stamina") or 0) / math.max(1, Character:GetAttribute("MaxStamina") or 100)
+		local Cost = Definition.OffCost or 0
+		if Id == "SpineImplant" and Skills.Has("ImSpecial") and not Skills.IsDisabled("ImSpecial") and Player:GetAttribute("Lineage") == Data.Get("ImSpecial").Lineage then Cost *= Data.Get("ImSpecial").OffCostScale end
+		local Idle = os.clock() - (Self.BuffCombatAt or -math.huge)
+		if Active and Entry.Owned then
+			if Stopping or not Self.Flags.Quest or not Self.Settings.FarmBuffs then Desired = false
+			elseif Id == "KarmaAwakening" then Desired = Combat or Idle < 1.5
+			else Desired = Stamina > math.max(Definition.MinStamina, Definition.StaminaDrain * 2) and (Combat or Idle < 8) end
+			if not Desired and Health <= Cost + 0.05 then Desired = true; table.insert(Status, Definition.Name .. ": health too low for safe deactivation") end
+		elseif not Active and Combat and Skills.Has(Id) and not Skills.IsDisabled(Id) and not Data.LockedByForm(Character, Id) and (not Definition.Lineage or Definition.Lineage == Player:GetAttribute("Lineage")) then
+			if Id == "KarmaAwakening" then
+				local Time, Maximum = Player:GetAttribute(Definition.MeterTime), Player:GetAttribute(Definition.MeterMax)
+				Desired = type(Time) == "number" and type(Maximum) == "number" and Time >= math.max(Definition.MinTime, Maximum * 0.5)
+			else
+				Desired = not Character:GetAttribute("HeavenlyRestriction") and Character:GetAttribute("BlessingForm") ~= "HeavenlyRestriction" and Health >= math.max(0.8, Cost * 2 + 0.25) and Stamina >= 0.9 and (Player:GetAttribute("SpineImplantReadyAt") or 0) <= workspace:GetServerTimeNow()
+			end
+		end
+		if Desired ~= Active and not Entry.Pending and (Stopping or os.clock() >= Entry.Next) and Skills.GetCooldown(Id) <= 0 and Skills.CanAfford(Id) then
+			Entry.Pending, Entry.Next = {On = Desired, Until = os.clock() + 5}, os.clock() + 2
+			Entry.Sent, Self.BuffCalling = false, Id
+			local Success, Failure = pcall(Skills.Cast, Id)
+			Self.BuffCalling = nil
+			if not Entry.Sent then Entry.Pending, Entry.Next = nil, os.clock() + 1 end
+			if not Success then Entry.Pending = nil; Self.Failures.Buffs = tostring(Failure) end
+		end
+		if Active then table.insert(Status, Definition.Name .. (Entry.Owned and " managed" or " manually active")) end
+	end
+	Self.BuffStatus = #Status > 0 and table.concat(Status, " · ") or Self.Flags.Quest and Self.Settings.FarmBuffs and "Farm buffs waiting for combat or recovery" or "Farm buffs off"
 end
 
 if setthreadidentity then setthreadidentity(8) end
@@ -940,7 +1083,7 @@ local Tests = Window:Tab("Tests")
 local Misc = Window:Tab("Misc")
 Main:Section("Kill aura")
 for _, Row in {
-	{"Aura", "Kill aura (equipped weapon)", Main}, {"Multi", "Multi target", Main}, {"Ranged", "Test ranged aura", Tests}, {"Silent", "Test silent aim", Tests}, {"Dash", "Infinite dash", Misc}
+	{"Aura", "Kill aura (equipped weapon)", Main}, {"Multi", "Multi target", Main}, {"Chests", "Collect owned chests", Misc}, {"Dash", "Infinite dash", Misc}
 } do
 	local Key, Label, Tab = table.unpack(Row)
 	Suite.Flags[Key] = false
@@ -954,6 +1097,7 @@ for _, Row in {{"SpeedMultiplier", "Attack speed", 1, 2, 0.1, 1}, {"MeleeRange",
 end
 Main:Label("Attack speed multiplies your native buffed speed. 1x keeps normal timing. Melee range and multi target also apply to quest farming.", {height = 65, textSize = 11})
 Main:Section("Quest selection")
+Suite.Controls.FarmBuffs = Main:Toggle("Use Karma / Spine when farming", {location = Suite.Settings, flag = "FarmBuffs", default = Suite.Settings.FarmBuffs}, function() Suite.SaveAt = os.clock() + 0.5 end)
 Suite.Flags.Quest = false
 Suite.Controls.Quest = Main:Toggle("Quest autofarm", {location = Suite.Flags, flag = "Quest", default = false}, function() Suite.Target, Suite.ShotPart = nil, nil end)
 Suite.Controls.QuestChoice = Main:Dropdown("Quest", {flag = "QuestChoice", list = {"Automatic"}}, function(Value)
@@ -968,21 +1112,21 @@ Main:Label("S-rank quests first; takes up to 3 for the same enemy. Depth measure
 Suite.Labels.Combat = Main:Label(Suite.CombatStatus, {height = 45, textSize = 11})
 Suite.Labels.Speed = Main:Label("Attack rate: waiting for attacks", {height = 65, textSize = 11})
 Suite.Labels.Farm = Main:Label(Suite.FarmStatus, {height = 65, textSize = 11})
-Tests:Section("Experimental settings")
-for _, Row in {
-	{"Fov", "Silent aim circle radius", 30, 500, 1, 0}, {"HeadChance", "Head targeting chance %", 0, 100, 1, 0}
-} do
-	local Key, Label, Minimum, Maximum, Step, Decimals = table.unpack(Row)
-	Suite.Controls[Key] = Tests:Slider(Label, {location = Suite.Settings, flag = Key, default = Suite.Settings[Key], min = Minimum, max = Maximum, step = Step, decimals = Decimals, precise = true}, function() Suite.SaveAt = os.clock() + 0.5 end)
-end
-Tests:Toggle("Silent aim: include enemy players", {location = Suite.Settings, flag = "AimPlayers", default = Suite.Settings.AimPlayers}, function() Suite.SaveAt = os.clock() + 0.5 end)
-Tests:Label("Ranged tests remain unverified. Ranged aura uses full projectile range; normal aura keeps native acquisition limits. Silent aim keeps the camera unchanged and uses weapon speed/gravity.", {height = 85, textSize = 11})
+Tests:Section("Ranged attack speed")
+Suite.Flags.RangedSpeedTest = false
+Suite.Controls.RangedSpeedTest = Tests:Toggle("Test faster ranged attacks", {location = Suite.Flags, flag = "RangedSpeedTest", default = false}, function() Suite.NextAttack = 0 end)
+Suite.Controls.RangedSpeedMultiplier = Tests:Slider("Ranged attack speed", {location = Suite.Settings, flag = "RangedSpeedMultiplier", default = Suite.Settings.RangedSpeedMultiplier, min = 1, max = 3, precise = true, step = 0.1, decimals = 1}, function() Suite.SaveAt = os.clock() + 0.5 end)
+Tests:Label("Enable kill aura or quest farming to use this test. Ranged weapons use their full projectile range. This changes requested cadence; allowed attacks and damage still depend on the server.", {height = 85, textSize = 11})
+Misc:Label("Collects only your owned quest chests and pauses quest travel while approaching. Opens through the native chest request, including the reveal stage.", {height = 75, textSize = 11})
+Main:Label("Karma saves its meter between fights. Spine waits for high health/stamina, stays on between nearby enemies, and switches off before stamina runs dry. Its native health penalty still applies.", {height = 85, textSize = 11})
+Suite.Labels.Chests = Misc:Label(Suite.ChestStatus, {height = 55, textSize = 11})
+Suite.Labels.Buffs = Main:Label(Suite.BuffStatus, {height = 65, textSize = 11})
 Suite.Labels.Tests = Tests:Label("No test requests yet", {height = 100, textSize = 11})
 Suite.Labels.Status = Misc:Label(Suite.Status, {height = 75, textSize = 11})
 Misc:Button("Copy diagnostics", function()
 	local Character = Player.Character
 	local Timing = Suite.Timing
-	local Text = "Ascendia " .. Suite.Version .. "\n" .. Suite.Status .. "\n" .. Suite.CombatStatus .. "\n" .. Suite.FarmStatus .. "\nWeapon: " .. tostring(Suite.WeaponName) .. "\nNative swing interval: " .. tostring(Timing and Timing.Interval) .. "s; multiplier " .. Suite.Settings.SpeedMultiplier .. "x\nRates (last 4s): " .. HttpService:JSONEncode(Suite:AttackRates()) .. "\nCounts: " .. HttpService:JSONEncode(Suite.Counts) .. "\nLast reply: " .. Suite.LastReply .. "\nAim: " .. HttpService:JSONEncode(Suite.LastAim or {}) .. "\nStamina: " .. tostring(Character and Character:GetAttribute("Stamina")) .. "/" .. tostring(Character and Character:GetAttribute("MaxStamina")) .. "\nFailures: " .. HttpService:JSONEncode(Suite.Failures) .. "\nHP decreases are observed replication, not attribution. Ranged tests remain unverified."
+	local Text = "Ascendia " .. Suite.Version .. "\n" .. Suite.Status .. "\n" .. Suite.CombatStatus .. "\n" .. Suite.FarmStatus .. "\nWeapon: " .. tostring(Suite.WeaponName) .. "\nNative swing interval: " .. tostring(Timing and Timing.Interval) .. "s; multiplier " .. Suite.Settings.SpeedMultiplier .. "x; active cadence " .. Suite:SpeedScale() .. "x\n" .. Suite.ChestStatus .. "\n" .. Suite.BuffStatus .. "\nRates (last 4s): " .. HttpService:JSONEncode(Suite:AttackRates()) .. "\nCounts: " .. HttpService:JSONEncode(Suite.Counts) .. "\nLast reply: " .. Suite.LastReply .. "\nAim: " .. HttpService:JSONEncode(Suite.LastAim or {}) .. "\nStamina: " .. tostring(Character and Character:GetAttribute("Stamina")) .. "/" .. tostring(Character and Character:GetAttribute("MaxStamina")) .. "\nFailures: " .. HttpService:JSONEncode(Suite.Failures) .. "\nHP decreases are observed replication, not attribution. Faster ranged attacks remain a test."
 	if setclipboard then setclipboard(Text) else print(Text) end
 end)
 Misc:Button("Stop all", function() for Key in Suite.Flags do Suite.Controls[Key]:Set(false) end end)
@@ -995,18 +1139,6 @@ Suite.Overlay.IgnoreGuiInset = true
 Suite.Overlay.ResetOnSpawn = false
 Suite.Overlay.DisplayOrder = 999999
 Suite.Overlay.Parent = Library.RootGui.Parent
-Suite.Circle = Instance.new("Frame")
-Suite.Circle.AnchorPoint = Vector2.new(0.5, 0.5)
-Suite.Circle.BackgroundTransparency = 1
-Suite.Circle.Visible = false
-Suite.Circle.Parent = Suite.Overlay
-local Corner = Instance.new("UICorner")
-Corner.CornerRadius = UDim.new(1, 0)
-Corner.Parent = Suite.Circle
-local Stroke = Instance.new("UIStroke")
-Stroke.Color = Color3.new(1, 1, 1)
-Stroke.Transparency = 0.25
-Stroke.Parent = Suite.Circle
 local Open = Instance.new("TextButton")
 Open.Name = "Open"
 Open.Text = "Ascendia"
@@ -1023,10 +1155,6 @@ local NextUi = 0
 table.insert(Suite.Connections, RunService.RenderStepped:Connect(function()
 	if Suite.Dead then return end
 	if setthreadidentity then setthreadidentity(8) end
-	local Mouse = UserInputService:GetMouseLocation()
-	Suite.Circle.Visible = Suite.Flags.Silent and Suite.Ready == true
-	Suite.Circle.Size = UDim2.fromOffset(Suite.Settings.Fov * 2, Suite.Settings.Fov * 2)
-	Suite.Circle.Position = UDim2.fromOffset(Mouse.X, Mouse.Y)
 	Open.Visible = UserInputService.PreferredInput == Enum.PreferredInput.Touch
 	if os.clock() < NextUi then return end
 	NextUi = os.clock() + 0.25
@@ -1038,8 +1166,10 @@ table.insert(Suite.Connections, RunService.RenderStepped:Connect(function()
 	Suite.Labels.Combat:Refresh(Suite.CombatStatus)
 	local Rates = Suite:AttackRates()
 	local Delay = Suite:AttackDelay()
-	Suite.Labels.Speed:Refresh(string.format("%.1fx requested · %.2fs interval\n%.1f/s sent · %.1f/s allowed · %.1f/s hit reports\nLocal gates: %d · refused: %d", Suite.Settings.SpeedMultiplier, Delay or 0, Rates.Sent, Rates.Allowed, Rates.Hits, Suite.Counts.LocalGates, Suite.Counts.Rejected))
+	Suite.Labels.Speed:Refresh(string.format("%.1fx requested · %.2fs interval\n%.1f/s sent · %.1f/s allowed · %.1f/s hit reports\nLocal gates: %d · refused: %d", Suite:SpeedScale(), Delay or 0, Rates.Sent, Rates.Allowed, Rates.Hits, Suite.Counts.LocalGates, Suite.Counts.Rejected))
 	Suite.Labels.Farm:Refresh(Suite.FarmStatus)
+	Suite.Labels.Chests:Refresh(Suite.ChestStatus)
+	Suite.Labels.Buffs:Refresh(Suite.BuffStatus)
 	Suite.Labels.Status:Refresh(Suite.Status .. (next(Suite.Failures) and "\n" .. HttpService:JSONEncode(Suite.Failures) or ""))
 	local Counts = Suite.Counts
 	Suite.Labels.Tests:Refresh("Use sent " .. Counts.UseSent .. " · allowed " .. Counts.Allowed .. " · declined " .. Counts.Rejected .. "\nHit reports " .. Counts.HitSent .. " · replies " .. Counts.HitReplies .. "\nObserved HP decreases " .. Counts.HpDecreases .. "\n" .. Suite.LastReply)
@@ -1068,6 +1198,20 @@ task.spawn(function()
 		local TickOk, TickFailure = pcall(function()
 			if os.clock() >= NextWorld then
 				NextWorld = os.clock() + 1
+				local Chests = workspace:FindFirstChild("QuestChests")
+				if Chests ~= Suite.ChestFolder then
+					if Suite.ChestAdded then Suite.ChestAdded:Disconnect() end
+					if Suite.ChestRemoved then Suite.ChestRemoved:Disconnect() end
+					Suite.ChestFolder = Chests
+					table.clear(Suite.Chests)
+					if Chests then
+						for _, Model in Chests:GetChildren() do if Model:IsA("Model") then Suite.Chests[Model] = {} end end
+						Suite.ChestAdded = Chests.ChildAdded:Connect(function(Model) if Model:IsA("Model") then Suite.Chests[Model] = {} end end)
+						Suite.ChestRemoved = Chests.ChildRemoved:Connect(function(Model) Suite.Chests[Model] = nil end)
+						table.insert(Suite.Connections, Suite.ChestAdded)
+						table.insert(Suite.Connections, Suite.ChestRemoved)
+					end
+				end
 				local Alive = workspace:FindFirstChild("Alive")
 				if Alive ~= Suite.Alive then
 					if Suite.Added then Suite.Added:Disconnect() end
@@ -1085,7 +1229,11 @@ task.spawn(function()
 			end
 			Suite:Weapon()
 			Suite:UpdateOwnership()
-			if os.clock() >= NextFarm then NextFarm = os.clock() + 0.25; Suite:QuestStep() end
+			if os.clock() >= NextFarm then
+				NextFarm = os.clock() + 0.25
+				if not Suite:ChestStep() then Suite:QuestStep() end
+				Suite:BuffStep()
+			end
 			Suite:Attack()
 			if Suite.SaveAt and os.clock() >= Suite.SaveAt then Suite:Save() end
 		end)
