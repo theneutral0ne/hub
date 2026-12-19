@@ -9,7 +9,7 @@ while not game:IsLoaded() or not Players.LocalPlayer or not Players.LocalPlayer:
 local Player = Players.LocalPlayer
 if Environment.AscendiaSuite then Environment.AscendiaSuite:Destroy() end
 local Suite = {
-	Version = "1.1.0", Flags = {}, Settings = {Quest = "Automatic", FarmDepth = 6.5, TravelSpeed = 20, SpeedMultiplier = 1, MeleeRange = 25, Fov = 180, HeadChance = 40, AimPlayers = false},
+	Version = "1.1.1", Flags = {}, Settings = {Quest = "Automatic", FarmDepth = 6.5, TravelSpeed = 20, SpeedMultiplier = 1, MeleeRange = 25, Fov = 180, HeadChance = 40, AimPlayers = false},
 	Native = {}, Hooks = {}, Connections = {}, Attributes = {}, Mobs = {}, Controls = {}, Labels = {}, Visited = {}, QuestChoices = {}, Failures = {},
 	Counts = {UseSent = 0, Allowed = 0, Rejected = 0, FireSent = 0, HitSent = 0, HitReplies = 0, ExplicitHitAccepts = 0, HpDecreases = 0, Redirected = 0, Queries = 0, DashBypasses = 0, DashSent = 0, DashAllowed = 0, DashRejected = 0},
 	Status = "Loading native systems", CombatStatus = "Combat off", FarmStatus = "Quest farm off", LastReply = "None", NextAttack = 0, NextQuest = 0, NextEquip = 0,
@@ -196,7 +196,7 @@ function Suite.StopTravel(Self)
 	if Travel.Root.Parent then Travel.Root.AssemblyLinearVelocity, Travel.Root.AssemblyAngularVelocity = Vector3.zero, Vector3.zero end
 end
 
-function Suite.Move(Self, Point, Face, Target)
+function Suite.Move(Self, Point, Face, Target, UndergroundDepth)
 	local Character, Root, Humanoid = Self:Character()
 	if not Character then return end
 	if Self.Travel and Self.Travel.Character ~= Character then Self:StopTravel() end
@@ -214,6 +214,19 @@ function Suite.Move(Self, Point, Face, Target)
 		Velocity.Parent = Root
 		Self.Travel = {Character = Character, Root = Root, Humanoid = Humanoid, AutoRotate = Humanoid.AutoRotate, Start = Root.CFrame, Attachment = Attachment, Velocity = Velocity, Collisions = {}}
 	end
+	local Travel = Self.Travel
+	if UndergroundDepth then
+		if not Travel.Underground or (Point - Travel.Point).Magnitude > 1 then
+			local Surface, Found = Self:GroundPoint(Root.Position + Vector3.new(0, math.max(Travel.Depth or 0, UndergroundDepth) + 4, 0))
+			local Ground = Found and Surface.Y - Humanoid.HipHeight - Root.Size.Y / 2 - 0.2 or Root.Position.Y
+			Travel.CruiseY = math.min(Root.Position.Y, Point.Y, Ground - 6.5)
+			Travel.Stage = "Down"
+		end
+		Travel.Depth, Travel.Below = UndergroundDepth, true
+	else
+		Travel.CruiseY, Travel.Stage = nil, nil
+	end
+	Travel.Underground = UndergroundDepth ~= nil
 	Self.Travel.Point, Self.Travel.Face, Self.Travel.Target = Point, Face, Target
 end
 
@@ -247,7 +260,14 @@ function Suite.StepTravel(Self, Delta)
 	end
 	Travel.Humanoid.AutoRotate = false
 	Travel.Root.AssemblyLinearVelocity, Travel.Root.AssemblyAngularVelocity = Vector3.zero, Vector3.zero
-	local Offset = Travel.Point - Travel.Root.Position
+	local Goal = Travel.Point
+	if Travel.Underground then
+		local Horizontal = Vector3.new(Goal.X - Travel.Root.Position.X, 0, Goal.Z - Travel.Root.Position.Z).Magnitude
+		if Travel.Stage == "Down" and Travel.Root.Position.Y <= Travel.CruiseY + 0.05 then Travel.Stage = "Across" end
+		if Travel.Stage == "Across" and Horizontal <= 0.05 then Travel.Stage = "Up" end
+		if Travel.Stage == "Down" then Goal = Vector3.new(Travel.Root.Position.X, Travel.CruiseY, Travel.Root.Position.Z) elseif Travel.Stage == "Across" then Goal = Vector3.new(Goal.X, Travel.CruiseY, Goal.Z) end
+	end
+	local Offset = Goal - Travel.Root.Position
 	local Distance = Offset.Magnitude
 	local Position = Travel.Root.Position
 	if Distance > 0.05 then Position += Offset.Unit * math.min(Distance, Self.Settings.TravelSpeed * math.min(Delta, 0.1)) end
@@ -650,7 +670,8 @@ function Suite.QuestStep(Self)
 		for BoardId, Board in Quests.Boards do
 			if (Board.Floor or 1) == Quests.Floor then
 				local Model = Boards[BoardId]
-				local Point = Model and Model:GetPivot().Position or Self.BoardSeeds[BoardId]
+				local Frame = Model and Model:FindFirstChildWhichIsA("BasePart", true) and Model:GetBoundingBox()
+				local Point = Frame and Frame.Position or Self.BoardSeeds[BoardId]
 				if Point then
 					for _, Id in Quests.Offers(Window, BoardId) do
 						local Quest = Quests.Definitions[Id]
@@ -666,13 +687,15 @@ function Suite.QuestStep(Self)
 		end
 		if not QuestId then Self:StopTravel(); Self.FarmStatus = "No eligible offered combat quest · refresh in " .. math.ceil(Quests.SecondsLeft(workspace:GetServerTimeNow())) .. "s"; return end
 		if ActiveCount >= Quests.MaxActive then Self:StopTravel(); Self.FarmStatus = "Quest slots full · finish or abandon a quest manually"; return end
-		local Goal = Self:GroundPoint(BoardPoint + Vector3.new(0, 0, 8))
-		Self:Move(Goal, BoardPoint)
-		Self.FarmStatus = "Going to quest board: " .. Definition.Name
 		local Nearest, Distance = Quests.NearestBoard(Root.Position)
 		local CloseBoard = Nearest and Boards[Nearest]
 		local OfferedHere = Nearest and table.find(Quests.Offers(Window, Nearest), QuestId)
-		if CloseBoard and OfferedHere and Distance <= Quests.BoardReach - 3 and not Self.QuestPending and os.clock() >= Self.NextQuest then
+		local InRange = CloseBoard and CloseBoard:FindFirstChildWhichIsA("BasePart", true) and OfferedHere and Distance <= Quests.BoardReach - 1
+		local Depth = math.max(1, Quests.BoardReach - 2)
+		local Goal = InRange and Root.Position or BoardPoint - Vector3.new(0, Depth, 0)
+		Self:Move(Goal, BoardPoint, nil, not InRange and Depth or nil)
+		Self.FarmStatus = InRange and "At quest board range: " .. Definition.Name or "Going below quest board: " .. Definition.Name
+		if InRange and not Self.QuestPending and os.clock() >= Self.NextQuest then
 			local Pending = {Id = QuestId, At = os.clock()}
 			Self.QuestPending = Pending
 			Self.NextQuest = os.clock() + 3
