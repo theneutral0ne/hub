@@ -10,16 +10,16 @@ local Player = Players.LocalPlayer
 local Previous = Environment.AscendiaSuite
 if Previous then Previous:Destroy() end
 local Suite = {
-	Version = "1.5.1", Flags = {}, Settings = {Quest = "Automatic", FarmDepth = 6.5, TravelSpeed = 20, SpeedMultiplier = 1, MeleeRange = 25, RangedSpeedMultiplier = 1, FarmBuffs = true},
+	Version = "1.6.0", Flags = {}, Settings = {Quest = "Automatic", FarmDepth = 6.5, TravelSpeed = 20, SpeedMultiplier = 1, MeleeRange = 25, RangedSpeedMultiplier = 1, FarmBuffs = true},
 	Native = {}, Hooks = {}, Connections = {}, Attributes = {}, Mobs = {}, Controls = {}, Labels = {}, Visited = {}, QuestChoices = {}, Failures = {}, QuestBackoff = {}, QuestReceipts = {}, Rates = {Sent = {}, Allowed = {}, Hits = {}},
 	Counts = {UseSent = 0, Allowed = 0, Rejected = 0, FireSent = 0, HitSent = 0, HitReplies = 0, ExplicitHitAccepts = 0, HpDecreases = 0, Redirected = 0, Queries = 0, DashBypasses = 0, DashSent = 0, DashAllowed = 0, DashRejected = 0, UseAttempts = 0, LocalGates = 0},
 	Chests = {}, Buffs = Previous and Previous.Buffs or {}, ChestStatus = "Chest collection off", BuffStatus = "Farm buffs off",
-	BossTimers = {}, BossProfiles = {}, BossCleared = {}, QuestRemovals = {},
+	BossTimers = {}, BossProfiles = {}, BossCleared = {}, BossAreas = {}, QuestRemovals = {},
 	Status = "Loading native systems", CombatStatus = "Combat off", FarmStatus = "Farm off", LastReply = "None", NextAttack = 0, NextQuest = 0, NextEquip = 0,
 	SettingsFile = "ascendia-settings-" .. game.PlaceId .. "-" .. Player.UserId .. ".json"
 }
 Environment.AscendiaSuite = Suite
-local Bounds = {FarmDepth = {1, 50}, TravelSpeed = {10, 250}, SpeedMultiplier = {1, 2}, MeleeRange = {5, 30}, RangedSpeedMultiplier = {1, 3}}
+local Bounds = {FarmDepth = {1, 50}, TravelSpeed = {10, 350}, SpeedMultiplier = {1, 2}, MeleeRange = {5, 30}, RangedSpeedMultiplier = {1, 3}}
 if type(readfile) == "function" then
 	local Success, Text = pcall(readfile, Suite.SettingsFile)
 	if Success then
@@ -467,6 +467,17 @@ end
 function Suite.MapCast(Self, Origin, Direction)
 	if not Self.GroundParams or os.clock() >= Self.GroundParamsAt then
 		Self.GroundParams = Self.Native.Ground.Params()
+		local Filter = Self.GroundParams.FilterDescendantsInstances
+		for _, Name in {"Dungeons", "IgrisHalls"} do local Folder = workspace:FindFirstChild(Name); if Folder then table.insert(Filter, Folder) end end
+		local Tower = workspace:FindFirstChild("TowerGrounds")
+		local Collision = Tower and Tower:FindFirstChild("Collision")
+		if Collision then table.insert(Filter, Collision) end
+		local Caves = workspace:FindFirstChild("VesperaCaves")
+		for _, Cave in Caves and Caves:GetChildren() or {} do
+			local Collision = Cave:FindFirstChild("Collision")
+			if Collision then table.insert(Filter, Collision) end
+		end
+		Self.GroundParams.FilterDescendantsInstances = Filter
 		Self.GroundParams.RespectCanCollide = true
 		Self.GroundParamsAt = os.clock() + 1
 	end
@@ -843,11 +854,12 @@ function Suite.BossChoice(Self, Root)
 			Self.BossCleared[Previous.Timer] = Previous.Timer:GetAttribute("RespawnAt") or 0
 		end
 	end
-	local Best, Cost, Loaded = nil, nil, {}
+	local Best, Cost, Loaded, Known = nil, nil, {}, {}
 	for Model in Self.Mobs do
 		local Part = Self:Hostile(Model)
 		local Mob = Model:GetAttribute("MobType")
-		if Part and Self:BossProfile(Mob) then
+		if Part and Mob ~= "Lazy" and Self:BossProfile(Mob) then
+			Known[Mob] = true
 			local Timer, Distance
 			for Entry in Self.BossTimers do
 				local Position = Entry:GetAttribute("Position")
@@ -857,22 +869,29 @@ function Suite.BossChoice(Self, Root)
 				end
 			end
 			if Timer then Loaded[Timer] = true end
-			local Goal, Reason = Self:FarmPosition(Model)
-			if Goal or Reason == "Terrain has not loaded" then
-				local Same = Previous and (Previous.Model == Model or Timer and Previous.Timer == Timer)
-				local Value = Same and -1 or (Part.Position - Root.Position).Magnitude
-				if not Cost or Value < Cost then Best, Cost = {Mob = Mob, Model = Model, Timer = Timer, Position = Part.Position}, Value end
-			end
+			local Same = Previous and (Previous.Model == Model or Timer and Previous.Timer == Timer or Previous.Area and Previous.Mob == Mob)
+			local Value = Same and -1 or (Part.Position - Root.Position).Magnitude
+			if not Cost or Value < Cost then Best, Cost = {Mob = Mob, Model = Model, Timer = Timer, Position = Part.Position}, Value end
 		end
 	end
 	for Timer in Self.BossTimers do
 		local Mob, Position = Timer:GetAttribute("MobType"), Timer:GetAttribute("Position")
+		if type(Mob) == "string" then Known[Mob] = true end
 		local Alive, Respawn = Timer:GetAttribute("Alive"), Timer:GetAttribute("RespawnAt") or 0
 		local Cleared = Self.BossCleared[Timer]
 		if Cleared and (Alive == false or Respawn ~= Cleared) then Self.BossCleared[Timer] = nil; Cleared = nil end
-		if not Loaded[Timer] and not Cleared and typeof(Position) == "Vector3" and (Alive == true or not Timer:GetAttribute("NoRespawn") and Respawn > 0 and Respawn <= workspace:GetServerTimeNow()) and Self:BossProfile(Mob) then
+		if Mob ~= "Lazy" and not Loaded[Timer] and not Cleared and typeof(Position) == "Vector3" and (Alive == true or not Timer:GetAttribute("NoRespawn") and Respawn > 0 and Respawn <= workspace:GetServerTimeNow()) and Self:BossProfile(Mob) then
 			local Value = Previous and Previous.Timer == Timer and -1 or (Position - Root.Position).Magnitude
 			if not Cost or Value < Cost then Best, Cost = {Mob = Mob, Timer = Timer, Position = Position}, Value end
+		end
+	end
+	if Best then return Best end
+	for Area in Self.BossAreas do
+		local Mob = Area.Parent and Area.Parent.Name
+		local Visited = Self.Visited[Area]
+		if Mob ~= "Lazy" and not Known[Mob] and Self:BossProfile(Mob) and (not Visited or os.clock() - Visited >= 30 or Previous and Previous.Area == Area and os.clock() - Visited < 3) then
+			local Value = Previous and Previous.Area == Area and -1 or (Area.Value - Root.Position).Magnitude
+			if not Cost or Value < Cost then Best, Cost = {Mob = Mob, Area = Area, Position = Area.Value}, Value end
 		end
 	end
 	return Best
@@ -933,10 +952,11 @@ function Suite.QuestAction(Self, Action, Id, Depth)
 	end)
 end
 
-function Suite.Scout(Self, Point)
+function Suite.Scout(Self, Point, AllowRise)
 	local _, Root = Self:Character()
 	local Ground = Self:GroundY(Point, nil, 0.5)
-	local Goal = Vector3.new(Point.X, math.min((Ground or Point.Y) - 6.5, Root.Position.Y), Point.Z)
+	local Height = Ground and Ground - 6.5 or math.min(Point.Y - 6.5, Root.Position.Y)
+	local Goal = Vector3.new(Point.X, AllowRise and Height or math.min(Height, Root.Position.Y), Point.Z)
 	Self:Move(Goal, nil, nil, Ground and Ground - Goal.Y or 6.5)
 	if Vector3.new(Point.X - Root.Position.X, 0, Point.Z - Root.Position.Z).Magnitude < 128 then Self:Stream(Point) end
 	return Ground and (Goal - Root.Position).Magnitude < 8, Ground ~= nil
@@ -955,6 +975,12 @@ function Suite.QuestStep(Self)
 	Self.BossFocus = Boss
 	if not Boss and not Self.Flags.Quest then Self:Hold(); Self.FarmStatus = "Boss farm waiting for an available boss or miniboss"; return end
 	if Self.QuestPending then Self:Hold(); Self.FarmStatus = "Waiting for quest " .. (Self.QuestPending.Action == "Abandon" and "abandonment" or "acceptance"); return end
+	if Boss and Boss.Area then
+		local Arrived, Ground = Self:Scout(Boss.Position, true)
+		if (Arrived or not Ground and Vector3.new(Boss.Position.X - Root.Position.X, 0, Boss.Position.Z - Root.Position.Z).Magnitude < 32) and (not Self.Visited[Boss.Area] or os.clock() - Self.Visited[Boss.Area] >= 30) then Self.Visited[Boss.Area] = os.clock() end
+		Self.FarmStatus = "Checking " .. Boss.Mob .. " spawn area · waiting for a live boss"
+		return
+	end
 	local Quests = Self.Native.Quests
 	local Window = Quests.Window(workspace:GetServerTimeNow())
 	local SelectedId = not Boss and Self.Settings.Quest ~= "Automatic" and Self.QuestChoices[Self.Settings.Quest] or nil
@@ -1012,7 +1038,7 @@ function Suite.QuestStep(Self)
 	end
 	local Best, Score
 	for _, Group in Groups do
-		if Group.Safe or not Group.Known or Group.Unknown then
+		if Boss or Group.Safe or not Group.Known or Group.Unknown then
 			local Value = Group.Rank * 100000000 + Group.Level * 10000 + math.min(#Group.Active, 3) * 100
 			if Self.BundleMob == Group.Mob and #Group.Active > 0 then Value += 500000 end
 			if not Score or Value > Score then Best, Score = Group, Value end
@@ -1033,7 +1059,7 @@ function Suite.QuestStep(Self)
 	end)
 	local Offer = #Best.Active < Quests.MaxActive and Best.Offers[1] or nil
 	if Offer and (Boss or Occupied < Quests.MaxActive) then
-		if not Offer.Point then Self:Scout(Boss.Position); Self.FarmStatus = "Loading " .. Offer.Board .. " quest board before fighting " .. Boss.Mob; return end
+		if not Offer.Point then Self:Scout(Boss.Position, true); Self.FarmStatus = "Loading " .. Offer.Board .. " quest board before fighting " .. Boss.Mob; return end
 		local Nearest, Distance = Quests.NearestBoard(Root.Position)
 		local CloseBoard = Nearest and Boards[Nearest]
 		local Reach = Self.BoardDepth and Self.BoardDepth + 1 or Quests.BoardReach - 1
@@ -1066,6 +1092,7 @@ function Suite.QuestStep(Self)
 	Self.FarmMob = Best.Mob
 	local Target
 	if Boss then Target = Boss.Model else Target = Self:Closest(Root.Position, math.huge, Best.Mob, true, true) end
+	local PositionFailure
 	if Target then
 		local Goal, Depth, _, Face = Self:FarmPosition(Target)
 		if Goal then
@@ -1074,8 +1101,9 @@ function Suite.QuestStep(Self)
 			Self.FarmStatus = Best.Mob .. " · " .. #Best.Active .. " quest(s) · " .. Best.Main.Definition.Tier .. " rank" .. string.format(" · %.1f below hitbox", Depth)
 			return
 		end
+		PositionFailure = Depth
 	end
-	if Boss then Self:Scout(Boss.Position); Self.FarmStatus = "Loading " .. Boss.Mob .. " boss spawn"; return end
+	if Boss then Self:Scout(Boss.Position, true); Self.FarmStatus = Boss.Mob .. " · " .. (PositionFailure or "loading boss spawn"); return end
 	local Areas = ReplicatedStorage:FindFirstChild("QuestAreas")
 	Areas = Areas and Areas:FindFirstChild(Best.Mob)
 	local Area, Cost
@@ -1266,8 +1294,8 @@ Suite.Controls.QuestChoice = Main:Dropdown("Quest", {flag = "QuestChoice", list 
 end)
 Main:Section("Shared farm settings")
 Suite.Controls.FarmDepth = Main:Slider("Farm depth (studs)", {location = Suite.Settings, flag = "FarmDepth", default = Suite.Settings.FarmDepth, min = 1, max = 50, precise = true, step = 0.5, decimals = 1}, function() Suite.SaveAt = os.clock() + 0.5 end)
-Suite.Controls.TravelSpeed = Main:Slider("Travel speed (studs/sec)", {location = Suite.Settings, flag = "TravelSpeed", default = Suite.Settings.TravelSpeed, min = 10, max = 250, precise = true, step = 1, decimals = 0}, function() Suite.SaveAt = os.clock() + 0.5 end)
-Main:Label("Boss farm takes priority, checks both board sections and replaces unrelated combat quests when slots are needed. Depth and travel speed apply to both farms. Normal quest farming excludes bosses and minibosses.", {height = 85, textSize = 11})
+Suite.Controls.TravelSpeed = Main:Slider("Travel speed (studs/sec)", {location = Suite.Settings, flag = "TravelSpeed", default = Suite.Settings.TravelSpeed, min = 10, max = 350, precise = true, step = 1, decimals = 0}, function() Suite.SaveAt = os.clock() + 0.5 end)
+Main:Label("Boss farm takes priority and checks both board sections. Lazy Golem is excluded. Depth and travel speed apply to both farms. Normal quest farming excludes bosses and minibosses.", {height = 85, textSize = 11})
 Suite.Labels.Combat = Main:Label(Suite.CombatStatus, {height = 45, textSize = 11})
 Suite.Labels.Speed = Main:Label("Attack rate: waiting for attacks", {height = 65, textSize = 11})
 Suite.Labels.Farm = Main:Label(Suite.FarmStatus, {height = 100, textSize = 11})
@@ -1377,6 +1405,21 @@ task.spawn(function()
 					end
 				end
 				local Chests = workspace:FindFirstChild("QuestChests")
+				local Areas = ReplicatedStorage:FindFirstChild("QuestAreas")
+				if Areas ~= Suite.BossAreaFolder then
+					if Suite.BossAreaAdded then Suite.BossAreaAdded:Disconnect() end
+					if Suite.BossAreaRemoved then Suite.BossAreaRemoved:Disconnect() end
+					Suite.BossAreaFolder = Areas
+					for Area in Suite.BossAreas do Suite.Visited[Area] = nil end
+					table.clear(Suite.BossAreas)
+					if Areas then
+						for _, Area in Areas:GetDescendants() do if Area:IsA("Vector3Value") then Suite.BossAreas[Area] = true end end
+						Suite.BossAreaAdded = Areas.DescendantAdded:Connect(function(Area) if Area:IsA("Vector3Value") then Suite.BossAreas[Area] = true end end)
+						Suite.BossAreaRemoved = Areas.DescendantRemoving:Connect(function(Area) Suite.BossAreas[Area], Suite.Visited[Area] = nil, nil end)
+						table.insert(Suite.Connections, Suite.BossAreaAdded)
+						table.insert(Suite.Connections, Suite.BossAreaRemoved)
+					end
+				end
 				if Chests ~= Suite.ChestFolder then
 					if Suite.ChestAdded then Suite.ChestAdded:Disconnect() end
 					if Suite.ChestRemoved then Suite.ChestRemoved:Disconnect() end
