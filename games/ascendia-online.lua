@@ -10,7 +10,7 @@ local Player = Players.LocalPlayer
 local Previous = Environment.AscendiaSuite
 if Previous then Previous:Destroy() end
 local Suite = {
-	Version = "1.5.0", Flags = {}, Settings = {Quest = "Automatic", FarmDepth = 6.5, TravelSpeed = 20, SpeedMultiplier = 1, MeleeRange = 25, RangedSpeedMultiplier = 1, FarmBuffs = true},
+	Version = "1.5.1", Flags = {}, Settings = {Quest = "Automatic", FarmDepth = 6.5, TravelSpeed = 20, SpeedMultiplier = 1, MeleeRange = 25, RangedSpeedMultiplier = 1, FarmBuffs = true},
 	Native = {}, Hooks = {}, Connections = {}, Attributes = {}, Mobs = {}, Controls = {}, Labels = {}, Visited = {}, QuestChoices = {}, Failures = {}, QuestBackoff = {}, QuestReceipts = {}, Rates = {Sent = {}, Allowed = {}, Hits = {}},
 	Counts = {UseSent = 0, Allowed = 0, Rejected = 0, FireSent = 0, HitSent = 0, HitReplies = 0, ExplicitHitAccepts = 0, HpDecreases = 0, Redirected = 0, Queries = 0, DashBypasses = 0, DashSent = 0, DashAllowed = 0, DashRejected = 0, UseAttempts = 0, LocalGates = 0},
 	Chests = {}, Buffs = Previous and Previous.Buffs or {}, ChestStatus = "Chest collection off", BuffStatus = "Farm buffs off",
@@ -661,7 +661,7 @@ function Suite.Initialize(Self)
 	if Self.Dead then return end
 	local Quests = Self.Native.Quests
 	for Id, Definition in Quests.Definitions do
-		if Definition.Enabled ~= false and not Definition.Miniboss and Definition.Objective.Kind == "Defeat" and Quests.OnThisFloor(Id) then
+		if Definition.Enabled ~= false and not Definition.Miniboss and Definition.Objective.Kind == "Defeat" and Quests.OnThisFloor(Id) and not Self:BossProfile(Definition.Objective.Mob) then
 			Self.QuestChoices[Definition.Name] = Id
 		end
 	end
@@ -966,7 +966,7 @@ function Suite.QuestStep(Self)
 	local function Add(Id, Definition, IsActive, BoardId, Point)
 		if not Definition or Definition.Enabled == false or (not Boss and Definition.Miniboss) or Definition.Objective.Kind ~= "Defeat" or not Quests.OnThisFloor(Id) then return end
 		if Seen[Id] or Boss and Definition.Objective.Mob ~= Boss.Mob then return end
-		if not Boss and Self.Flags.Boss and not Selected and Self:BossProfile(Definition.Objective.Mob) then return end
+		if not Boss and Self:BossProfile(Definition.Objective.Mob) then return end
 		Seen[Id] = true
 		if Selected and Definition.Objective.Mob ~= Selected.Objective.Mob then return end
 		local Mob = Definition.Objective.Mob
@@ -1267,7 +1267,7 @@ end)
 Main:Section("Shared farm settings")
 Suite.Controls.FarmDepth = Main:Slider("Farm depth (studs)", {location = Suite.Settings, flag = "FarmDepth", default = Suite.Settings.FarmDepth, min = 1, max = 50, precise = true, step = 0.5, decimals = 1}, function() Suite.SaveAt = os.clock() + 0.5 end)
 Suite.Controls.TravelSpeed = Main:Slider("Travel speed (studs/sec)", {location = Suite.Settings, flag = "TravelSpeed", default = Suite.Settings.TravelSpeed, min = 10, max = 250, precise = true, step = 1, decimals = 0}, function() Suite.SaveAt = os.clock() + 0.5 end)
-Main:Label("Boss farm takes priority, checks both board sections and replaces unrelated combat quests when slots are needed. Depth and travel speed apply to both farms. Normal quests still prefer S rank.", {height = 85, textSize = 11})
+Main:Label("Boss farm takes priority, checks both board sections and replaces unrelated combat quests when slots are needed. Depth and travel speed apply to both farms. Normal quest farming excludes bosses and minibosses.", {height = 85, textSize = 11})
 Suite.Labels.Combat = Main:Label(Suite.CombatStatus, {height = 45, textSize = 11})
 Suite.Labels.Speed = Main:Label("Attack rate: waiting for attacks", {height = 65, textSize = 11})
 Suite.Labels.Farm = Main:Label(Suite.FarmStatus, {height = 100, textSize = 11})
