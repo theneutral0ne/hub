@@ -9,14 +9,14 @@ while not game:IsLoaded() or not Players.LocalPlayer or not Players.LocalPlayer:
 local Player = Players.LocalPlayer
 if Environment.AscendiaSuite then Environment.AscendiaSuite:Destroy() end
 local Suite = {
-	Version = "1.0.0", Flags = {}, Settings = {Quest = "Automatic", TravelSpeed = 20, SpeedMultiplier = 1.5, MeleeRange = 25, MaxTargets = 8, Fov = 180, HeadChance = 40, AimPlayers = false},
+	Version = "1.0.1", Flags = {}, Settings = {Quest = "Automatic", FarmDepth = 6.5, TravelSpeed = 20, SpeedMultiplier = 1.5, MeleeRange = 25, MaxTargets = 8, Fov = 180, HeadChance = 40, AimPlayers = false},
 	Native = {}, Hooks = {}, Connections = {}, Attributes = {}, Mobs = {}, Controls = {}, Labels = {}, Visited = {}, QuestChoices = {}, Failures = {},
 	Counts = {UseSent = 0, Allowed = 0, Rejected = 0, FireSent = 0, HitSent = 0, HitReplies = 0, ExplicitHitAccepts = 0, HpDecreases = 0, Redirected = 0, Queries = 0},
 	Status = "Loading native systems", CombatStatus = "Combat off", FarmStatus = "Quest farm off", LastReply = "None", NextAttack = 0, NextQuest = 0, NextEquip = 0,
 	SettingsFile = "ascendia-settings-" .. game.PlaceId .. "-" .. Player.UserId .. ".json"
 }
 Environment.AscendiaSuite = Suite
-local Bounds = {TravelSpeed = {5, 50}, SpeedMultiplier = {1, 3}, MeleeRange = {5, 60}, MaxTargets = {1, 32}, Fov = {30, 500}, HeadChance = {0, 100}}
+local Bounds = {FarmDepth = {1, 50}, TravelSpeed = {5, 50}, SpeedMultiplier = {1, 3}, MeleeRange = {5, 60}, MaxTargets = {1, 32}, Fov = {30, 500}, HeadChance = {0, 100}}
 if type(readfile) == "function" then
 	local Success, Text = pcall(readfile, Suite.SettingsFile)
 	if Success then
@@ -191,13 +191,23 @@ function Suite.StopTravel(Self)
 	local Travel = Self.Travel
 	Self.Travel = nil
 	if not Travel then return end
+	if Travel.Below and Travel.Root.Parent and Player.Character == Travel.Character and Travel.Humanoid.Health > 0 then
+		local Safe, Found = Self:GroundPoint(Travel.Root.Position + Vector3.new(0, (Travel.Depth or 0) + 4, 0))
+		local Position = Travel.Root.Position
+		if Found and Position.Y < Safe.Y then Position = Safe elseif not Found then Position = Travel.Start.Position end
+		local Facing = Travel.Start.LookVector
+		Facing = Vector3.new(Facing.X, 0, Facing.Z)
+		if Facing.Magnitude < 0.1 then Facing = Vector3.new(0, 0, -1) end
+		Travel.Root.CFrame = CFrame.lookAt(Position, Position + Facing)
+	end
+	if Travel.Orientation then Travel.Orientation:Destroy() end
 	for _, Object in {Travel.Velocity, Travel.Attachment} do Object:Destroy() end
 	for Part, Value in Travel.Collisions do if Part.Parent then Part.CanCollide = Value end end
 	if Travel.Humanoid.Parent then Travel.Humanoid.AutoRotate = Travel.AutoRotate end
 	if Travel.Root.Parent then Travel.Root.AssemblyLinearVelocity, Travel.Root.AssemblyAngularVelocity = Vector3.zero, Vector3.zero end
 end
 
-function Suite.Move(Self, Point, Face)
+function Suite.Move(Self, Point, Face, Target)
 	local Character, Root, Humanoid = Self:Character()
 	if not Character then return end
 	if Self.Travel and Self.Travel.Character ~= Character then Self:StopTravel() end
@@ -213,15 +223,47 @@ function Suite.Move(Self, Point, Face)
 		Velocity.VectorVelocity = Vector3.zero
 		Velocity.ForceLimitsEnabled = false
 		Velocity.Parent = Root
-		Self.Travel = {Character = Character, Root = Root, Humanoid = Humanoid, AutoRotate = Humanoid.AutoRotate, Attachment = Attachment, Velocity = Velocity, Collisions = {}}
+		Self.Travel = {Character = Character, Root = Root, Humanoid = Humanoid, AutoRotate = Humanoid.AutoRotate, Start = Root.CFrame, Attachment = Attachment, Velocity = Velocity, Collisions = {}}
 	end
-	Self.Travel.Point, Self.Travel.Face = Point, Face
+	Self.Travel.Point, Self.Travel.Face, Self.Travel.Target = Point, Face, Target
+end
+
+function Suite.FarmPosition(Self, Target)
+	local TargetRoot = Self:Hostile(Target)
+	if not TargetRoot or not Self.Profile then return end
+	local Minimum, Maximum = 1, math.max(1, Self:Reach() - 0.5)
+	if not Self.Profile.Projectile and not Self.Flags.Extended then
+		local Character = Player.Character
+		local Scale = Character and Character:GetAttribute("BodyScale") or 1
+		Scale = math.max(1, type(Scale) == "number" and Scale or 1)
+		for _, Box in Self.Profile.Hitboxes or {} do
+			if Box.Type == "Blunt" and typeof(Box.Size) == "Vector3" then
+				local Offset = Box.Offset
+				local Position = typeof(Offset) == "CFrame" and Offset.Position or typeof(Offset) == "Vector3" and Offset or Vector3.new(0, 0, -4)
+				Minimum = math.max(Minimum, (-Position.Z - Box.Size.Z / 2) * Scale + 0.25)
+				Maximum = math.min(Maximum, (-Position.Z + Box.Size.Z / 2) * Scale - 0.5)
+			end
+		end
+	end
+	Maximum = math.max(0.5, Maximum)
+	local Depth = math.clamp(Self.Settings.FarmDepth, math.min(Minimum, Maximum), Maximum)
+	return TargetRoot.Position - Vector3.new(0, Depth, 0), Depth, TargetRoot
 end
 
 function Suite.StepTravel(Self, Delta)
 	local Travel = Self.Travel
 	if not Travel then return end
 	if not Self.Flags.Quest or not Self:CanAct() or Player.Character ~= Travel.Character or not Travel.Root.Parent then Self:StopTravel(); return end
+	if Travel.Target then
+		Self:Weapon()
+		local Point, Depth, TargetRoot = Self:FarmPosition(Travel.Target)
+		if Point then
+			Travel.Point, Travel.Depth, Travel.Face, Travel.Below = Point, Depth, TargetRoot.Position, true
+		else
+			Travel.Target, Self.FarmTarget = nil, nil
+			Travel.Point, Travel.Face = Travel.Root.Position, nil
+		end
+	end
 	for _, Part in Travel.Character:GetDescendants() do
 		if Part:IsA("BasePart") then
 			if Travel.Collisions[Part] == nil then Travel.Collisions[Part] = Part.CanCollide end
@@ -235,8 +277,28 @@ function Suite.StepTravel(Self, Delta)
 	local Position = Travel.Root.Position
 	if Distance > 0.05 then Position += Offset.Unit * math.min(Distance, Self.Settings.TravelSpeed * math.min(Delta, 0.1)) end
 	local Face = Travel.Face or Travel.Point
-	Face = Vector3.new(Face.X, Position.Y, Face.Z)
-	Travel.Root.CFrame = (Face - Position).Magnitude > 0.1 and CFrame.lookAt(Position, Face) or CFrame.new(Position) * Travel.Root.CFrame.Rotation
+	local Melee = Travel.Target ~= nil and Self.Profile ~= nil and not Self.Profile.Projectile
+	local Frame
+	if Melee and (Face - Position).Magnitude > 0.1 then
+		local Direction = (Face - Position).Unit
+		Frame = CFrame.lookAt(Position, Face, math.abs(Direction.Y) > 0.95 and Vector3.new(0, 0, 1) or Vector3.new(0, 1, 0))
+	else
+		Face = Vector3.new(Face.X, Position.Y, Face.Z)
+		local Facing = Vector3.new(Travel.Start.LookVector.X, 0, Travel.Start.LookVector.Z)
+		if Facing.Magnitude < 0.1 then Facing = Vector3.new(0, 0, -1) end
+		Frame = (Face - Position).Magnitude > 0.1 and CFrame.lookAt(Position, Face) or CFrame.lookAt(Position, Position + Facing)
+	end
+	if Melee and not Travel.Orientation then
+		local Orientation = Instance.new("AlignOrientation")
+		Orientation.Name = "AscendiaFarmFacing"
+		Orientation.Mode = Enum.OrientationAlignmentMode.OneAttachment
+		Orientation.Attachment0 = Travel.Attachment
+		Orientation.RigidityEnabled = true
+		Orientation.Parent = Travel.Root
+		Travel.Orientation = Orientation
+	end
+	if Travel.Orientation then Travel.Orientation.Enabled = Melee; Travel.Orientation.CFrame = Frame.Rotation end
+	Travel.Root.CFrame = Frame
 end
 
 function Suite.GroundPoint(Self, Point)
@@ -251,7 +313,7 @@ function Suite.GroundPoint(Self, Point)
 	Params.FilterDescendantsInstances = Ignore
 	Params.RespectCanCollide = true
 	local Hit = workspace:Raycast(Point + Vector3.new(0, 15, 0), Vector3.new(0, -60, 0), Params)
-	return Hit and Hit.Position + Vector3.new(0, Humanoid.HipHeight + Root.Size.Y / 2 + 0.2, 0) or Point
+	return Hit and Hit.Position + Vector3.new(0, Humanoid.HipHeight + Root.Size.Y / 2 + 0.2, 0) or Point, Hit ~= nil
 end
 
 function Suite.Predict(Self, Origin, Position, Velocity, Speed, Gravity, Range)
@@ -632,16 +694,10 @@ function Suite.QuestStep(Self)
 	local Target = Self:Closest(Root.Position, math.huge, Mob, true)
 	if Target then
 		Self.FarmTarget = Target
-		local TargetRoot = Self:Hostile(Target)
-		local Away = Root.Position - TargetRoot.Position
-		Away = Vector3.new(Away.X, 0, Away.Z)
-		if Away.Magnitude < 0.1 then Away = Vector3.new(0, 0, 1) end
-		local Contact = Self:Contact(Target, TargetRoot.Position + Away.Unit * 100)
-		local Distance = Self.Profile.Projectile and math.min(35, Self:Reach() * 0.4) or math.clamp(Self:Reach() * 0.45, 2, 4)
-		local Goal = Self:GroundPoint(Contact + Away.Unit * Distance)
-		Self:Move(Goal, TargetRoot.Position)
+		local Goal, Depth, TargetRoot = Self:FarmPosition(Target)
+		Self:Move(Goal, TargetRoot.Position, Target)
 		local Entry = Active:FindFirstChild(QuestId)
-		Self.FarmStatus = Definition.Name .. " · " .. tostring(Entry and Entry.Value or 0) .. "/" .. Definition.Objective.Count
+		Self.FarmStatus = Definition.Name .. " · " .. tostring(Entry and Entry.Value or 0) .. "/" .. Definition.Objective.Count .. string.format(" · %.1f studs below", Depth)
 		return
 	end
 	local Areas = ReplicatedStorage:FindFirstChild("QuestAreas")
@@ -706,8 +762,9 @@ Suite.Controls.QuestChoice = Main:Dropdown("Quest", {flag = "QuestChoice", list 
 	Suite.FarmTarget, Suite.FarmMob = nil, nil
 	Suite.SaveAt = os.clock() + 0.5
 end)
+Suite.Controls.FarmDepth = Main:Slider("Farm depth (studs)", {location = Suite.Settings, flag = "FarmDepth", default = Suite.Settings.FarmDepth, min = 1, max = 50, precise = true, step = 0.5, decimals = 1}, function() Suite.SaveAt = os.clock() + 0.5 end)
 Suite.Controls.TravelSpeed = Main:Slider("Travel speed (studs/sec)", {location = Suite.Settings, flag = "TravelSpeed", default = Suite.Settings.TravelSpeed, min = 5, max = 50, precise = true, step = 1, decimals = 0}, function() Suite.SaveAt = os.clock() + 0.5 end)
-Main:Label("Uses your equipped weapon. Combat quests on the current floor only; existing quests are kept. Ranged farming uses native ammo and projectiles.", {height = 65, textSize = 11})
+Main:Label("Farms below enemies with float/noclip. Depth is capped to weapon reach; ranged attacks still need a clear shot. Current-floor combat quests only; existing quests are kept.", {height = 75, textSize = 11})
 Suite.Labels.Combat = Main:Label(Suite.CombatStatus, {height = 45, textSize = 11})
 Suite.Labels.Farm = Main:Label(Suite.FarmStatus, {height = 65, textSize = 11})
 Tests:Section("Experimental settings")
