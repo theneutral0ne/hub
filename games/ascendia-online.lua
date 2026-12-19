@@ -10,11 +10,12 @@ local Player = Players.LocalPlayer
 local Previous = Environment.AscendiaSuite
 if Previous then Previous:Destroy() end
 local Suite = {
-	Version = "1.3.1", Flags = {}, Settings = {Quest = "Automatic", FarmDepth = 6.5, TravelSpeed = 20, SpeedMultiplier = 1, MeleeRange = 25, RangedSpeedMultiplier = 1, FarmBuffs = true},
+	Version = "1.4.0", Flags = {}, Settings = {Quest = "Automatic", FarmDepth = 6.5, TravelSpeed = 20, SpeedMultiplier = 1, MeleeRange = 25, RangedSpeedMultiplier = 1, FarmBuffs = true},
 	Native = {}, Hooks = {}, Connections = {}, Attributes = {}, Mobs = {}, Controls = {}, Labels = {}, Visited = {}, QuestChoices = {}, Failures = {}, QuestBackoff = {}, QuestReceipts = {}, Rates = {Sent = {}, Allowed = {}, Hits = {}},
 	Counts = {UseSent = 0, Allowed = 0, Rejected = 0, FireSent = 0, HitSent = 0, HitReplies = 0, ExplicitHitAccepts = 0, HpDecreases = 0, Redirected = 0, Queries = 0, DashBypasses = 0, DashSent = 0, DashAllowed = 0, DashRejected = 0, UseAttempts = 0, LocalGates = 0},
 	Chests = {}, Buffs = Previous and Previous.Buffs or {}, ChestStatus = "Chest collection off", BuffStatus = "Farm buffs off",
-	Status = "Loading native systems", CombatStatus = "Combat off", FarmStatus = "Quest farm off", LastReply = "None", NextAttack = 0, NextQuest = 0, NextEquip = 0,
+	BossTimers = {}, BossProfiles = {}, BossCleared = {}, QuestRemovals = {},
+	Status = "Loading native systems", CombatStatus = "Combat off", FarmStatus = "Farm off", LastReply = "None", NextAttack = 0, NextQuest = 0, NextEquip = 0,
 	SettingsFile = "ascendia-settings-" .. game.PlaceId .. "-" .. Player.UserId .. ".json"
 }
 Environment.AscendiaSuite = Suite
@@ -51,7 +52,7 @@ function Suite.CanAct(Self, IgnoreCombatStates)
 	local Character = Self:Character()
 	if not Self.Ready or not Character or Self.Dead then return false end
 	if Player:GetAttribute("InCreator") or Player:GetAttribute("InSlotMenu") or Player:GetAttribute("ChoosingSlot") or GuiService.MenuIsOpen then return false end
-	if Self.Native.Menu.IsOpen and not ((Self.Flags.Quest or Self.Flags.Chests) and Player:GetAttribute("MenuTab") == "Inventory") then return false end
+	if Self.Native.Menu.IsOpen and not ((Self.Flags.Quest or Self.Flags.Boss or Self.Flags.Chests) and Player:GetAttribute("MenuTab") == "Inventory") then return false end
 	if Character:GetAttribute("Mounted") or Character:GetAttribute("MountBusy") or Character:GetAttribute("WingFlying") then return false end
 	return IgnoreCombatStates == true or not Self.Native.State.Has(Character, "Stunned") and not Self.Native.State.Has(Character, "DodgeCooldown")
 end
@@ -81,7 +82,7 @@ function Suite.RestoreAttribute(Self, Object, Key)
 end
 
 function Suite.UpdateOwnership(Self)
-	local Automatic = Self.Flags.Aura or Self.Flags.Quest
+	local Automatic = Self.Flags.Aura or Self.Flags.Quest or Self.Flags.Boss
 	for _, Key in {"AutoM1", "AutoSkills"} do
 		if Automatic then Self:OwnAttribute(Player, Key, false) else Self:RestoreAttribute(Player, Key) end
 	end
@@ -267,7 +268,7 @@ function Suite.Stream(Self, Point)
 	if Self.StreamPending or Self.StreamAt and os.clock() < Self.StreamAt then return end
 	Self.StreamAt, Self.StreamPending = os.clock() + 2, true
 	task.spawn(function()
-		if not Self.Dead and (Self.Flags.Quest or Self.ChestTarget) then
+		if not Self.Dead and (Self.Flags.Quest or Self.Flags.Boss or Self.ChestTarget) then
 			local Success, Failure = pcall(Player.RequestStreamAroundAsync, Player, Point, 1)
 			Self.Failures.Stream = not Success and tostring(Failure) or nil
 		end
@@ -354,7 +355,7 @@ end
 function Suite.StepTravel(Self, Delta)
 	local Travel = Self.Travel
 	if not Travel then return end
-	if not (Self.Flags.Quest or Self.Flags.Chests and Self.ChestTarget) or not Self:CanAct(true) or Player.Character ~= Travel.Character or not Travel.Root.Parent then Self:StopTravel(); return end
+	if not (Self.Flags.Quest or Self.Flags.Boss or Self.Flags.Chests and Self.ChestTarget) or not Self:CanAct(true) or Player.Character ~= Travel.Character or not Travel.Root.Parent then Self:StopTravel(); return end
 	if Travel.Target then
 		Self:Weapon()
 		local Point, Depth, TargetRoot, Face = Self:FarmPosition(Travel.Target)
@@ -574,22 +575,23 @@ function Suite.Attack(Self)
 	local Profile = Self:Weapon()
 	if not Profile then Self.Target = nil; Self.CombatStatus = "Equip a weapon"; return end
 	for _, Entry in Self.Buffs do if Entry.Character == Character and Entry.Pending then Self.CombatStatus = "Waiting for farm buff state"; return end end
-	local Automatic = Self.Flags.Aura or Self.Flags.Quest
+	local Automatic = Self.Flags.Aura or Self.Flags.Quest or Self.Flags.Boss
 	if not Automatic then Self.Target = nil; Self.CombatStatus = "Combat off"; return end
-	if Self.Flags.Quest and not Self.FarmMob and not Self.Flags.Aura then Self.Target = nil; Self.CombatStatus = "Waiting for a quest target"; return end
+	if Self.BossFocus and not Self.FarmTarget then Self.Target = nil; Self.CombatStatus = "Preparing boss quests or loading the boss"; return end
+	if (Self.Flags.Quest or Self.Flags.Boss) and not Self.FarmMob and not Self.Flags.Aura then Self.Target = nil; Self.CombatStatus = "Waiting for a quest target"; return end
 	local Target = Self.FarmTarget and Self:Hostile(Self.FarmTarget) and Self.FarmTarget or nil
-	if Self.Flags.Quest and Self.FarmMob then
+	if (Self.Flags.Quest or Self.Flags.Boss) and Self.FarmMob then
 		Target = Target or Self:Closest(Root.Position, Self:Reach(), Self.FarmMob, false, true)
 	else
 		Target = Target or Self:Closest(Root.Position, Self:Reach())
 	end
 	if Target then
 		local Point = Self:Contact(Target, Root.Position)
-		if (Point - Root.Position).Magnitude > Self:Reach() + 0.1 or Self.Flags.Quest and not Self:FarmPosition(Target) then Target = nil end
+		if (Point - Root.Position).Magnitude > Self:Reach() + 0.1 or (Self.Flags.Quest or Self.Flags.Boss) and not Self:FarmPosition(Target) then Target = nil end
 	end
 	Self.Target = Target
 	if not Target then Self.ShotPart = nil; Self.CombatStatus = "No eligible enemy in equipped weapon range"; return end
-	if Self.Flags.Quest and (not Self.Travel or not Self.Travel.GroundY or Root.Position.Y + Self:Cover() > Self.Travel.GroundY + 0.05) then Self.CombatStatus = "Moving to a covered underground position"; return end
+	if (Self.Flags.Quest or Self.Flags.Boss) and (not Self.Travel or not Self.Travel.GroundY or Root.Position.Y + Self:Cover() > Self.Travel.GroundY + 0.05) then Self.CombatStatus = "Moving to a covered underground position"; return end
 	local TargetRoot, TargetHumanoid = Self:Hostile(Target)
 	if Profile.Projectile then
 		local Origin = Root.Position + Vector3.new(0, 1.2, 0)
@@ -639,6 +641,7 @@ function Suite.Initialize(Self)
 		Weapon = Controllers:WaitForChild("WeaponController", 20), Hitbox = Controllers:WaitForChild("HitboxController", 20), Menu = Controllers:WaitForChild("Menu", 20), Stand = Controllers:WaitForChild("Stand", 20),
 		Movement = Controllers:WaitForChild("MovementController", 20),
 		Skills = Controllers:WaitForChild("Skills", 20), SkillData = Data:WaitForChild("Skills", 20),
+		MobData = Data:WaitForChild("Mobs", 20),
 		Ground = Modules:WaitForChild("Services", 20):WaitForChild("MapGround", 20),
 		Weapons = Data:WaitForChild("Weapons", 20), Quests = Data:WaitForChild("Quests", 20), State = Packages:WaitForChild("StateService", 20), Net = Packages:WaitForChild("NetRay", 20)
 	} do
@@ -689,7 +692,7 @@ function Suite.InstallHooks(Self)
 		local Origin, Direction = OriginalAim(Character, Range, ...)
 		if Self.Dead or Character ~= Player.Character or not Self:CanAct() or not Self.Profile or not Self.Profile.Projectile then return Origin, Direction end
 		local Part
-		if (Self.Flags.Aura or Self.Flags.Quest) and Self.Target and Self:Hostile(Self.Target) then
+		if (Self.Flags.Aura or (Self.Flags.Quest or Self.Flags.Boss)) and Self.Target and Self:Hostile(Self.Target) then
 			Part = Self.ShotPart
 			if not Part or not Part.Parent or not Part:IsDescendantOf(Self.Target) or not Self:Visible(Origin, Part) then Part = Self:AimPart(Self.Target, Origin, false) end
 		end
@@ -709,7 +712,7 @@ function Suite.InstallHooks(Self)
 	table.insert(Self.Hooks, {Object = Weapon, Key = "GetAim", Previous = OriginalAim, Wrapper = AimWrapper})
 	local OriginalQuery = Hitbox.Spawn
 	local QueryWrapper = function(Character, Config, ...)
-		if Self.Dead or Character ~= Player.Character or not Self:CanAct() or not Self.Profile or Self.Profile.Projectile or not Self.NativeUntil or os.clock() > Self.NativeUntil or not (Self.Flags.Aura or Self.Flags.Quest) or type(Config) ~= "table" or Config.debugDuration ~= 0.3 then return OriginalQuery(Character, Config, ...) end
+		if Self.Dead or Character ~= Player.Character or not Self:CanAct() or not Self.Profile or Self.Profile.Projectile or not Self.NativeUntil or os.clock() > Self.NativeUntil or not (Self.Flags.Aura or (Self.Flags.Quest or Self.Flags.Boss)) or type(Config) ~= "table" or Config.debugDuration ~= 0.3 then return OriginalQuery(Character, Config, ...) end
 		Self.Counts.Queries += 1
 		local Range = Self:Reach()
 		local Query = table.clone(Config)
@@ -719,7 +722,7 @@ function Suite.InstallHooks(Self)
 		local Root = Character:FindFirstChild("HumanoidRootPart")
 		local Eligible = {}
 		for _, Model in Targets do
-			if Self:Hostile(Model) and (Self:Contact(Model, Root.Position) - Root.Position).Magnitude <= Range and Self:ClearPath(Model, Root.Position) then table.insert(Eligible, Model) end
+			if Self:Hostile(Model) and (not Self.BossFocus or Model == Self.FarmTarget) and (Self:Contact(Model, Root.Position) - Root.Position).Magnitude <= Range and Self:ClearPath(Model, Root.Position) then table.insert(Eligible, Model) end
 		end
 		table.sort(Eligible, function(Left, Right)
 			if Left == Right then return false end
@@ -814,29 +817,155 @@ function Suite.InstallHooks(Self)
 	table.insert(Self.Hooks, {Object = Movement, Key = "Dodge", Previous = OriginalDodge, Wrapper = DodgeWrapper})
 end
 
-function Suite.QuestStep(Self)
-	Self.FarmTarget, Self.FarmMob = nil, nil
-	if not Self.Flags.Quest or not Self:CanAct(true) then Self:StopTravel(); Self.FarmStatus = Self.Flags.Quest and "Quest farm paused: character or menu state" or "Quest farm off"; return end
-	if not Self:CanAct() then Self:Hold(); Self.FarmStatus = "Holding underground while combat is disabled"; return end
-	local Character, Root = Self:Character()
-	if not Self.Profile then Self:Hold(); Self.FarmStatus = "Equip a weapon for quest farming"; return end
+function Suite.BossProfile(Self, Mob)
+	if type(Mob) ~= "string" then return end
+	local Profile = Self.BossProfiles[Mob]
+	if Profile == nil then
+		local Definition = Self.Native.MobData.GetByName(Mob)
+		Profile = Definition and (Definition.boss or Definition.miniboss) and Definition or false
+		Self.BossProfiles[Mob] = Profile
+	end
+	return Profile or nil
+end
+
+function Suite.BossChoice(Self, Root)
+	local Previous = Self.BossFocus
+	if Previous and Previous.Model then
+		local Humanoid = Previous.Model:FindFirstChildOfClass("Humanoid")
+		if Humanoid and Humanoid.Health <= 0 and Previous.Timer and Self.BossTimers[Previous.Timer] then
+			Self.BossCleared[Previous.Timer] = Previous.Timer:GetAttribute("RespawnAt") or 0
+		end
+	end
+	local Choices, Loaded = {}, {}
+	for Model in Self.Mobs do
+		local Part = Self:Hostile(Model)
+		local Mob = Model:GetAttribute("MobType")
+		local Profile = Part and Self:BossProfile(Mob)
+		if Profile then
+			local Timer, Distance
+			for Entry in Self.BossTimers do
+				local Position = Entry:GetAttribute("Position")
+				if Entry:GetAttribute("MobType") == Mob and typeof(Position) == "Vector3" then
+					local Cost = (Part.Position - Position).Magnitude
+					if not Distance or Cost < Distance then Timer, Distance = Entry, Cost end
+				end
+			end
+			if Timer then Loaded[Timer] = true end
+			local Goal, Reason = Self:FarmPosition(Model)
+			if Goal or Reason == "Terrain has not loaded" then
+				table.insert(Choices, {Mob = Mob, Model = Model, Timer = Timer, Position = Part.Position, Profile = Profile})
+			end
+		end
+	end
+	for Timer in Self.BossTimers do
+		local Mob, Position = Timer:GetAttribute("MobType"), Timer:GetAttribute("Position")
+		local Profile = Self:BossProfile(Mob)
+		local Alive, Respawn = Timer:GetAttribute("Alive"), Timer:GetAttribute("RespawnAt") or 0
+		local Cleared = Self.BossCleared[Timer]
+		if Cleared and (Alive == false or Respawn ~= Cleared) then Self.BossCleared[Timer] = nil; Cleared = nil end
+		if Profile and not Loaded[Timer] and not Cleared and typeof(Position) == "Vector3" and (Alive == true or not Timer:GetAttribute("NoRespawn") and Respawn > 0 and Respawn <= workspace:GetServerTimeNow()) then
+			table.insert(Choices, {Mob = Mob, Timer = Timer, Position = Position, Profile = Profile})
+		end
+	end
+	local Best, Cost
+	for _, Choice in Choices do
+		local Same = Previous and (Choice.Model and Choice.Model == Previous.Model or Choice.Timer and Choice.Timer == Previous.Timer)
+		local Value = Same and -1 or (Choice.Position - Root.Position).Magnitude
+		if not Cost or Value < Cost then Best, Cost = Choice, Value end
+	end
+	return Best
+end
+
+function Suite.QuestEpoch(Self, Id)
+	local Quests = Self.Native.Quests
+	local Definition = Quests.Definitions[Id]
+	local Time = workspace:GetServerTimeNow()
+	return Definition and Definition.Miniboss and -Quests.MinibossHour(Time) or Quests.Window(Time)
+end
+
+function Suite.QuestInventory(Self)
 	local Data = Player:FindFirstChild("Data")
 	local Progression = Data and Data:FindFirstChild("Progression")
 	local Level = Progression and Progression:FindFirstChild("Level")
 	local Folder = Data and Data:FindFirstChild("Quests")
-	local Active = Folder and Folder:FindFirstChild("Active")
-	local Taken = Folder and Folder:FindFirstChild("Taken")
-	if not Active or not Taken or not Level then Self:Hold(); Self.FarmStatus = "Waiting for replicated quest data"; return end
-	if Self.QuestPending then Self:Hold(); Self.FarmStatus = "Waiting for quest acceptance"; return end
+	local Active, Taken = Folder and Folder:FindFirstChild("Active"), Folder and Folder:FindFirstChild("Taken")
+	if not Active or not Taken or not Level then return end
+	for Id, Receipt in table.clone(Self.QuestReceipts) do
+		if Active:FindFirstChild(Id) or os.clock() >= Receipt.Until or Receipt.Window ~= Self:QuestEpoch(Id) then Self.QuestReceipts[Id] = nil end
+	end
+	for Id, Until in table.clone(Self.QuestRemovals) do
+		if not Active:FindFirstChild(Id) or os.clock() >= Until then Self.QuestRemovals[Id] = nil end
+	end
+	local Occupied = 0
+	for _, Entry in Active:GetChildren() do
+		local Definition = Self.Native.Quests.Definitions[Entry.Name]
+		if Entry:IsA("ValueBase") and not Self.QuestRemovals[Entry.Name] and (not Definition or not Definition.Outside) then Occupied += 1 end
+	end
+	for _ in Self.QuestReceipts do Occupied += 1 end
+	return Active, Taken, Level, Occupied
+end
+
+function Suite.QuestAction(Self, Action, Id, Depth)
+	if Self.QuestPending or os.clock() < Self.NextQuest then return end
+	if (Self.QuestBackoff[Id] or 0) > os.clock() then return end
+	local Pending = {Id = Id, Action = Action, At = os.clock(), Window = Self:QuestEpoch(Id)}
+	Self.QuestPending, Self.NextQuest = Pending, os.clock() + 0.75
+	Self.QuestRequest:Request({Action = Action, Id = Id}):andThen(function(Reply)
+		if Self.Dead or Self.QuestPending ~= Pending then return end
+		Self.QuestPending = nil
+		if Reply and Reply.ok then
+			Self.QuestBackoff[Id] = nil
+			if Action == "Take" then Self.QuestReceipts[Id] = {Window = Pending.Window, Until = os.clock() + 8}
+			else Self.QuestRemovals[Id] = os.clock() + 8; Self.QuestReceipts[Id] = nil end
+			Self.Failures.Quest = nil
+		else
+			local Message = tostring(Reply and Reply.message or "Quest request declined")
+			Self.Failures.Quest = Message
+			if Depth and Message:lower():find("quest board", 1, true) then
+				Self.BoardDepth, Self.NextQuest = math.max(6.5, Depth - 3), os.clock() + 1.5
+			else Self.QuestBackoff[Id] = os.clock() + 15 end
+		end
+	end, function(Failure)
+		if Self.QuestPending == Pending then Self.QuestPending = nil end
+		if not Self.Dead then Self.QuestBackoff[Id] = os.clock() + 15; Self.Failures.Quest = tostring(Failure) end
+	end)
+end
+
+function Suite.Scout(Self, Point)
+	local _, Root = Self:Character()
+	local Ground = Self:GroundY(Point, nil, 0.5)
+	local Goal = Vector3.new(Point.X, math.min((Ground or Point.Y) - 6.5, Root.Position.Y), Point.Z)
+	Self:Move(Goal, nil, nil, Ground and Ground - Goal.Y or 6.5)
+	if Vector3.new(Point.X - Root.Position.X, 0, Point.Z - Root.Position.Z).Magnitude < 128 then Self:Stream(Point) end
+	return Ground and (Goal - Root.Position).Magnitude < 8, Ground ~= nil
+end
+
+function Suite.QuestStep(Self)
+	Self.FarmTarget, Self.FarmMob = nil, nil
+	if not Self.Flags.Boss then Self.BossFocus = nil end
+	if not (Self.Flags.Quest or Self.Flags.Boss) or not Self:CanAct(true) then Self:StopTravel(); Self.FarmStatus = (Self.Flags.Quest or Self.Flags.Boss) and "Farm paused: character or menu state" or "Farm off"; return end
+	if not Self:CanAct() then Self:Hold(); Self.FarmStatus = "Holding underground while combat is disabled"; return end
+	local Character, Root = Self:Character()
+	if not Self.Profile then Self:Hold(); Self.FarmStatus = "Equip a weapon for farming"; return end
+	local Active, Taken, Level, Occupied = Self:QuestInventory()
+	if not Active then Self:Hold(); Self.FarmStatus = "Waiting for replicated quest data"; return end
+	local Boss = Self.Flags.Boss and Self:BossChoice(Root) or nil
+	Self.BossFocus = Boss
+	if not Boss and not Self.Flags.Quest then Self:Hold(); Self.FarmStatus = "Boss farm waiting for an available boss or miniboss"; return end
+	if Self.QuestPending then Self:Hold(); Self.FarmStatus = "Waiting for quest " .. (Self.QuestPending.Action == "Abandon" and "abandonment" or "acceptance"); return end
 	local Quests = Self.Native.Quests
 	local Window = Quests.Window(workspace:GetServerTimeNow())
-	local SelectedId = Self.Settings.Quest ~= "Automatic" and Self.QuestChoices[Self.Settings.Quest] or nil
+	local SelectedId = not Boss and Self.Settings.Quest ~= "Automatic" and Self.QuestChoices[Self.Settings.Quest] or nil
 	local Selected = SelectedId and Quests.Definitions[SelectedId]
-	if Self.Settings.Quest ~= "Automatic" and not Selected then Self:Hold(); Self.FarmStatus = "Selected quest is unavailable"; return end
-	local Groups, Occupied = {}, 0
+	if not Boss and Self.Settings.Quest ~= "Automatic" and not Selected then Self:Hold(); Self.FarmStatus = "Selected quest is unavailable"; return end
+	local Groups, Seen = {}, {}
+	if Boss then Groups[Boss.Mob] = {Mob = Boss.Mob, Active = {}, Offers = {}, Rank = 0, Level = Boss.Profile.level or 0, Main = {Definition = {Tier = "Boss"}}} end
 	local Ranks = {F = 1, C = 2, B = 3, A = 4, S = 5}
 	local function Add(Id, Definition, IsActive, BoardId, Point)
-		if not Definition or Definition.Enabled == false or Definition.Miniboss or Definition.Objective.Kind ~= "Defeat" or not Quests.OnThisFloor(Id) then return end
+		if not Definition or Definition.Enabled == false or (not Boss and Definition.Miniboss) or Definition.Objective.Kind ~= "Defeat" or not Quests.OnThisFloor(Id) then return end
+		if Seen[Id] or Boss and Definition.Objective.Mob ~= Boss.Mob then return end
+		if not Boss and Self.Flags.Boss and not Selected and Self:BossProfile(Definition.Objective.Mob) then return end
+		Seen[Id] = true
 		if Selected and Definition.Objective.Mob ~= Selected.Objective.Mob then return end
 		local Mob = Definition.Objective.Mob
 		local Group = Groups[Mob]
@@ -848,31 +977,24 @@ function Suite.QuestStep(Self)
 	end
 	for _, Entry in Active:GetChildren() do
 		local Definition = Quests.Definitions[Entry.Name]
-		if Entry:IsA("ValueBase") then
-			if not Definition or not Definition.Outside then Occupied += 1 end
-			if Definition and type(Entry.Value) == "number" and Entry.Value < Definition.Objective.Count then Add(Entry.Name, Definition, true) end
-		end
+		if Entry:IsA("ValueBase") and not Self.QuestRemovals[Entry.Name] and Definition and type(Entry.Value) == "number" and Entry.Value < Definition.Objective.Count then Add(Entry.Name, Definition, true) end
 	end
-	for Id, Receipt in table.clone(Self.QuestReceipts) do
-		if Active:FindFirstChild(Id) or os.clock() >= Receipt.Until or Receipt.Window ~= Window then
-			Self.QuestReceipts[Id] = nil
-		else
-			Occupied += 1
-			Add(Id, Quests.Definitions[Id], true)
-		end
-	end
+	for Id in Self.QuestReceipts do Add(Id, Quests.Definitions[Id], true) end
 	local Boards = Quests.BoardModels()
-	if Occupied < Quests.MaxActive then
+	if Boss or Occupied < Quests.MaxActive then
 		for BoardId, Board in Quests.Boards do
 			if (Board.Floor or 1) == Quests.Floor then
 				local Model = Boards[BoardId]
 				local Frame = Model and Model:FindFirstChildWhichIsA("BasePart", true) and Model:GetBoundingBox()
 				local Point = Frame and Frame.Position or Self.BoardSeeds[BoardId]
-				if Point then
-					for _, Id in Quests.Offers(Window, BoardId) do
+				if Frame then Self.BoardSeeds[BoardId] = Point end
+				if Point or Boss then
+					local Offers = table.clone(Quests.Offers(Window, BoardId))
+					if Boss then for _, Id in Quests.MinibossOffers(Quests.MinibossHour(workspace:GetServerTimeNow()), BoardId) do table.insert(Offers, Id) end end
+					for _, Id in Offers do
 						local Definition = Quests.Definitions[Id]
 						local Previous = Taken:FindFirstChild(Id)
-						if Definition and Definition.LevelRequirement <= Level.Value and not Active:FindFirstChild(Id) and not Self.QuestReceipts[Id] and (not Previous or Previous.Value ~= Window) and (not Self.QuestBackoff[Id] or os.clock() >= Self.QuestBackoff[Id]) then Add(Id, Definition, false, BoardId, Point) end
+						if Definition and (Boss or Definition.LevelRequirement <= Level.Value) and not Active:FindFirstChild(Id) and not Self.QuestReceipts[Id] and (not Previous or Previous.Value ~= Self:QuestEpoch(Id)) and (Boss or not Self.QuestBackoff[Id] or os.clock() >= Self.QuestBackoff[Id]) then Add(Id, Definition, false, BoardId, Point) end
 					end
 				end
 			end
@@ -901,49 +1023,47 @@ function Suite.QuestStep(Self)
 	end
 	Self.BundleMob = Best.Mob
 	table.sort(Best.Offers, function(Left, Right)
+		local ABlocked, BBlocked = (Self.QuestBackoff[Left.Id] or 0) > os.clock(), (Self.QuestBackoff[Right.Id] or 0) > os.clock()
+		if ABlocked ~= BBlocked then return not ABlocked end
 		if Left.Rank ~= Right.Rank then return Left.Rank > Right.Rank end
-		local A, B = (Left.Point - Root.Position).Magnitude, (Right.Point - Root.Position).Magnitude
+		local A, B = Left.Point and (Left.Point - Root.Position).Magnitude or math.huge, Right.Point and (Right.Point - Root.Position).Magnitude or math.huge
 		return A == B and Left.Id < Right.Id or A < B
 	end)
-	local Offer = Best.Offers[1]
-	if Offer and Occupied < Quests.MaxActive then
+	local Offer = #Best.Active < Quests.MaxActive and Best.Offers[1] or nil
+	if Offer and (Boss or Occupied < Quests.MaxActive) then
+		if not Offer.Point then Self:Scout(Boss.Position); Self.FarmStatus = "Loading " .. Offer.Board .. " quest board before fighting " .. Boss.Mob; return end
 		local Nearest, Distance = Quests.NearestBoard(Root.Position)
 		local CloseBoard = Nearest and Boards[Nearest]
 		local Reach = Self.BoardDepth and Self.BoardDepth + 1 or Quests.BoardReach - 1
-		local InRange = CloseBoard and CloseBoard:FindFirstChildWhichIsA("BasePart", true) and table.find(Quests.Offers(Window, Nearest), Offer.Id) and Distance <= Reach
+		local OfferedHere = Nearest and (table.find(Quests.Offers(Window, Nearest), Offer.Id) or Boss and table.find(Quests.MinibossOffers(Quests.MinibossHour(workspace:GetServerTimeNow()), Nearest), Offer.Id))
+		local InRange = CloseBoard and CloseBoard:FindFirstChildWhichIsA("BasePart", true) and OfferedHere and Distance <= Reach
 		local Depth = math.min(Quests.BoardReach - 2, Self.BoardDepth or Quests.BoardReach - 2)
 		local Goal = InRange and Root.Position or Offer.Point - Vector3.new(0, Depth, 0)
 		Self:Move(Goal, Offer.Point, nil, Depth)
 		Self.FarmStatus = (InRange and "Collecting " or "Going below board for ") .. Best.Mob .. " quests · " .. Occupied .. "/" .. Quests.MaxActive .. " slots"
 		if InRange and os.clock() >= Self.NextQuest then
-			local Pending = {Id = Offer.Id, At = os.clock()}
-			Self.QuestPending = Pending
-			Self.NextQuest = os.clock() + 0.75
-			Self.QuestRequest:Request({Action = "Take", Id = Offer.Id}):andThen(function(Reply)
-				if Self.Dead or Self.QuestPending ~= Pending then return end
-				Self.QuestPending = nil
-				if Reply and Reply.ok then
-					Self.QuestReceipts[Offer.Id] = {Window = Window, Until = os.clock() + 8}
-					Self.Failures.Quest = nil
-				else
-					local Message = tostring(Reply and Reply.message or "Quest was not accepted")
-					Self.Failures.Quest = Message
-					if Message:lower():find("quest board", 1, true) then
-						Self.BoardDepth = math.max(6.5, Depth - 3)
-						Self.NextQuest = os.clock() + 1.5
-					else
-						Self.QuestBackoff[Offer.Id] = os.clock() + 15
+			if (Self.QuestBackoff[Offer.Id] or 0) > os.clock() then Self.FarmStatus = "Waiting to retry " .. Offer.Definition.Name; return end
+			if Boss and Occupied >= Quests.MaxActive then
+				local Drop, Cost
+				local Candidates = {}
+				for _, Entry in Active:GetChildren() do if Entry:IsA("ValueBase") then Candidates[Entry.Name] = Entry.Value end end
+				for Id in Self.QuestReceipts do Candidates[Id] = Candidates[Id] or 0 end
+				for Id, Progress in Candidates do
+					local Definition = Quests.Definitions[Id]
+					if Definition and not Definition.Outside and Definition.Objective.Kind == "Defeat" and Definition.Objective.Mob ~= Boss.Mob and type(Progress) == "number" and Progress < Definition.Objective.Count and not Self.QuestRemovals[Id] and (not Self.QuestBackoff[Id] or os.clock() >= Self.QuestBackoff[Id]) then
+						local Value = (Definition.Miniboss and 1000 or 0) + Progress / Definition.Objective.Count * 100 + (Ranks[Definition.Tier] or 0)
+						if not Cost or Value < Cost then Drop, Cost = Id, Value end
 					end
 				end
-			end, function(Failure)
-				if Self.QuestPending == Pending then Self.QuestPending = nil end
-				if not Self.Dead then Self.QuestBackoff[Offer.Id] = os.clock() + 15; Self.Failures.Quest = tostring(Failure) end
-			end)
+				if Drop then Self:QuestAction("Abandon", Drop, Depth); Self.FarmStatus = "Making room for " .. Boss.Mob .. " quests"
+				else Self.FarmStatus = "Boss quests need a slot · keeping noncombat/completed quests" end
+			else Self:QuestAction("Take", Offer.Id, Depth) end
 		end
 		return
 	end
 	Self.FarmMob = Best.Mob
-	local Target = Self:Closest(Root.Position, math.huge, Best.Mob, true, true)
+	local Target
+	if Boss then Target = Boss.Model else Target = Self:Closest(Root.Position, math.huge, Best.Mob, true, true) end
 	if Target then
 		Self.FarmTarget = Target
 		local Goal, Depth, TargetRoot, Face = Self:FarmPosition(Target)
@@ -951,6 +1071,7 @@ function Suite.QuestStep(Self)
 		Self.FarmStatus = Best.Mob .. " · " .. #Best.Active .. " quest(s) · " .. Best.Main.Definition.Tier .. " rank" .. string.format(" · %.1f below hitbox", Depth)
 		return
 	end
+	if Boss then Self:Scout(Boss.Position); Self.FarmStatus = "Loading " .. Boss.Mob .. " boss spawn"; return end
 	local Areas = ReplicatedStorage:FindFirstChild("QuestAreas")
 	Areas = Areas and Areas:FindFirstChild(Best.Mob)
 	local Area, Cost
@@ -961,11 +1082,8 @@ function Suite.QuestStep(Self)
 		end
 	end
 	if Area then
-		local Ground = Self:GroundY(Area.Value, nil, 0.5)
-		local Point = Vector3.new(Area.Value.X, math.min((Ground or Area.Value.Y) - 6.5, Root.Position.Y), Area.Value.Z)
-		Self:Move(Point, nil, nil, Ground and Ground - Point.Y or 6.5)
-		if Vector3.new(Area.Value.X - Root.Position.X, 0, Area.Value.Z - Root.Position.Z).Magnitude < 128 then Self:Stream(Area.Value) end
-		if Ground and (Point - Root.Position).Magnitude < 8 then Self.Visited[Area] = os.clock() end
+		local Arrived, Ground = Self:Scout(Area.Value)
+		if Arrived then Self.Visited[Area] = os.clock() end
 		Self.FarmStatus = (Ground and "Searching " or "Loading terrain for ") .. Best.Mob .. " spawn area"
 	else
 		Self:Hold()
@@ -978,7 +1096,7 @@ function Suite.ChestStep(Self)
 	if not Self.Flags.Chests or not Self:CanAct(true) then
 		if Self.ChestTarget then
 			Self.ChestTarget = nil
-			if Self.Flags.Quest and Self:CanAct(true) then Self:Hold() else Self:StopTravel() end
+			if (Self.Flags.Quest or Self.Flags.Boss) and Self:CanAct(true) then Self:Hold() else Self:StopTravel() end
 		end
 		Self.ChestStatus = Self.Flags.Chests and "Chest collection paused" or "Chest collection off"
 		return false
@@ -994,7 +1112,7 @@ function Suite.ChestStep(Self)
 	if not Target then
 		if Self.ChestTarget then
 			Self.ChestTarget = nil
-			if Self.Flags.Quest and Self:CanAct(true) then Self:Hold() else Self:StopTravel() end
+			if (Self.Flags.Quest or Self.Flags.Boss) and Self:CanAct(true) then Self:Hold() else Self:StopTravel() end
 		end
 		Self.ChestStatus = "No unclaimed owned chest is ready"
 		return false
@@ -1040,7 +1158,7 @@ function Suite.BuffStep(Self, Stopping)
 	if not Self.Ready or not Character then return end
 	local Skills, Data = Self.Native.Skills, Self.Native.SkillData
 	local TargetRoot, TargetHumanoid = Self:Hostile(Self.FarmTarget)
-	local Combat = not Stopping and Self.Flags.Quest and Self.Settings.FarmBuffs and not Self.ChestTarget and Self:CanAct() and TargetRoot and TargetHumanoid.Health > 1 and Self.Travel and Self.Travel.GroundY and Root.Position.Y + Self:Cover() <= Self.Travel.GroundY + 0.05 and (Self:Contact(Self.FarmTarget, Root.Position) - Root.Position).Magnitude <= Self:Reach()
+	local Combat = not Stopping and (Self.Flags.Quest or Self.Flags.Boss) and Self.Settings.FarmBuffs and not Self.ChestTarget and Self:CanAct() and TargetRoot and TargetHumanoid.Health > 1 and Self.Travel and Self.Travel.GroundY and Root.Position.Y + Self:Cover() <= Self.Travel.GroundY + 0.05 and (Self:Contact(Self.FarmTarget, Root.Position) - Root.Position).Magnitude <= Self:Reach()
 	if Combat then Self.BuffCombatAt = os.clock() end
 	local Status = {}
 	for _, Id in {"KarmaAwakening", "SpineImplant"} do
@@ -1065,7 +1183,7 @@ function Suite.BuffStep(Self, Stopping)
 		if Id == "SpineImplant" and Skills.Has("ImSpecial") and not Skills.IsDisabled("ImSpecial") and Player:GetAttribute("Lineage") == Data.Get("ImSpecial").Lineage then Cost *= Data.Get("ImSpecial").OffCostScale end
 		local Idle = os.clock() - (Self.BuffCombatAt or -math.huge)
 		if Active and Entry.Owned then
-			if Stopping or not Self.Flags.Quest or not Self.Settings.FarmBuffs then Desired = false
+			if Stopping or not (Self.Flags.Quest or Self.Flags.Boss) or not Self.Settings.FarmBuffs then Desired = false
 			elseif Id == "KarmaAwakening" then Desired = Combat or Idle < 1.5
 			else Desired = Stamina > math.max(Definition.MinStamina, Definition.StaminaDrain * 2) and (Combat or Idle < 8) end
 			if not Desired and Health <= Cost + 0.05 then Desired = true; table.insert(Status, Definition.Name .. ": health too low for safe deactivation") end
@@ -1087,7 +1205,7 @@ function Suite.BuffStep(Self, Stopping)
 		end
 		if Active then table.insert(Status, Definition.Name .. (Entry.Owned and " managed" or " manually active")) end
 	end
-	Self.BuffStatus = #Status > 0 and table.concat(Status, " · ") or Self.Flags.Quest and Self.Settings.FarmBuffs and "Farm buffs waiting for combat or recovery" or "Farm buffs off"
+	Self.BuffStatus = #Status > 0 and table.concat(Status, " · ") or (Self.Flags.Quest or Self.Flags.Boss) and Self.Settings.FarmBuffs and "Farm buffs waiting for combat or recovery" or "Farm buffs off"
 end
 
 if setthreadidentity then setthreadidentity(8) end
@@ -1129,9 +1247,11 @@ for _, Row in {{"SpeedMultiplier", "Attack speed", 1, 2, 0.1, 1}, {"MeleeRange",
 	local Key, Label, Minimum, Maximum, Step, Decimals = table.unpack(Row)
 	Suite.Controls[Key] = Main:Slider(Label, {location = Suite.Settings, flag = Key, default = Suite.Settings[Key], min = Minimum, max = Maximum, step = Step, decimals = Decimals, precise = true}, function() Suite.SaveAt = os.clock() + 0.5 end)
 end
-Main:Label("Attack speed multiplies your native buffed speed. 1x keeps normal timing. Melee range and multi target also apply to quest farming.", {height = 65, textSize = 11})
-Main:Section("Quest selection")
+Main:Label("Attack speed multiplies your native buffed speed. 1x keeps normal timing. Melee range and multi target also apply to both farms.", {height = 65, textSize = 11})
+Main:Section("Farming")
 Suite.Controls.FarmBuffs = Main:Toggle("Use Karma / Spine when farming", {location = Suite.Settings, flag = "FarmBuffs", default = Suite.Settings.FarmBuffs}, function() Suite.SaveAt = os.clock() + 0.5 end)
+Suite.Flags.Boss = false
+Suite.Controls.Boss = Main:Toggle("Boss farm", {location = Suite.Flags, flag = "Boss", default = false}, function() Suite.BossFocus, Suite.FarmTarget, Suite.FarmMob, Suite.Target = nil, nil, nil, nil end)
 Suite.Flags.Quest = false
 Suite.Controls.Quest = Main:Toggle("Quest autofarm", {location = Suite.Flags, flag = "Quest", default = false}, function() Suite.Target, Suite.ShotPart = nil, nil end)
 Suite.Controls.QuestChoice = Main:Dropdown("Quest", {flag = "QuestChoice", list = {"Automatic"}}, function(Value)
@@ -1140,9 +1260,10 @@ Suite.Controls.QuestChoice = Main:Dropdown("Quest", {flag = "QuestChoice", list 
 	Suite.FarmTarget, Suite.FarmMob = nil, nil
 	Suite.SaveAt = os.clock() + 0.5
 end)
+Main:Section("Shared farm settings")
 Suite.Controls.FarmDepth = Main:Slider("Farm depth (studs)", {location = Suite.Settings, flag = "FarmDepth", default = Suite.Settings.FarmDepth, min = 1, max = 50, precise = true, step = 0.5, decimals = 1}, function() Suite.SaveAt = os.clock() + 0.5 end)
 Suite.Controls.TravelSpeed = Main:Slider("Travel speed (studs/sec)", {location = Suite.Settings, flag = "TravelSpeed", default = Suite.Settings.TravelSpeed, min = 10, max = 250, precise = true, step = 1, decimals = 0}, function() Suite.SaveAt = os.clock() + 0.5 end)
-Main:Label("S-rank quests first; takes up to 3 for the same enemy. Depth measures below the hitbox bottom. Skips enemies without a covered, reachable position. Inventory stays usable while farming.", {height = 85, textSize = 11})
+Main:Label("Boss farm takes priority, checks both board sections and replaces unrelated combat quests when slots are needed. Depth and travel speed apply to both farms. Normal quests still prefer S rank.", {height = 85, textSize = 11})
 Suite.Labels.Combat = Main:Label(Suite.CombatStatus, {height = 45, textSize = 11})
 Suite.Labels.Speed = Main:Label("Attack rate: waiting for attacks", {height = 65, textSize = 11})
 Suite.Labels.Farm = Main:Label(Suite.FarmStatus, {height = 100, textSize = 11})
@@ -1150,7 +1271,7 @@ Tests:Section("Ranged attack speed")
 Suite.Flags.RangedSpeedTest = false
 Suite.Controls.RangedSpeedTest = Tests:Toggle("Test faster ranged attacks", {location = Suite.Flags, flag = "RangedSpeedTest", default = false}, function() Suite.NextAttack = 0 end)
 Suite.Controls.RangedSpeedMultiplier = Tests:Slider("Ranged attack speed", {location = Suite.Settings, flag = "RangedSpeedMultiplier", default = Suite.Settings.RangedSpeedMultiplier, min = 1, max = 3, precise = true, step = 0.1, decimals = 1}, function() Suite.SaveAt = os.clock() + 0.5 end)
-Tests:Label("Enable kill aura or quest farming to use this test. Ranged weapons use their full projectile range. This changes requested cadence; allowed attacks and damage still depend on the server.", {height = 85, textSize = 11})
+Tests:Label("Enable kill aura or either farm to use this test. Ranged weapons use their full projectile range. This changes requested cadence; allowed attacks and damage still depend on the server.", {height = 85, textSize = 11})
 Misc:Label("Collects only your owned quest chests and pauses quest travel while approaching. Opens through the native chest request, including the reveal stage.", {height = 75, textSize = 11})
 Main:Label("Karma saves its meter between fights. Spine waits for high health/stamina, stays on between nearby enemies, and switches off before stamina runs dry. Its native health penalty still applies.", {height = 85, textSize = 11})
 Suite.Labels.Chests = Misc:Label(Suite.ChestStatus, {height = 55, textSize = 11})
@@ -1232,6 +1353,21 @@ task.spawn(function()
 		local TickOk, TickFailure = pcall(function()
 			if os.clock() >= NextWorld then
 				NextWorld = os.clock() + 1
+				local Bosses = ReplicatedStorage:FindFirstChild("BossSpawns")
+				if Bosses ~= Suite.BossFolder then
+					if Suite.BossAdded then Suite.BossAdded:Disconnect() end
+					if Suite.BossRemoved then Suite.BossRemoved:Disconnect() end
+					Suite.BossFolder = Bosses
+					table.clear(Suite.BossTimers)
+					table.clear(Suite.BossCleared)
+					if Bosses then
+						for _, Timer in Bosses:GetChildren() do Suite.BossTimers[Timer] = true end
+						Suite.BossAdded = Bosses.ChildAdded:Connect(function(Timer) Suite.BossTimers[Timer] = true end)
+						Suite.BossRemoved = Bosses.ChildRemoved:Connect(function(Timer) Suite.BossTimers[Timer], Suite.BossCleared[Timer] = nil, nil end)
+						table.insert(Suite.Connections, Suite.BossAdded)
+						table.insert(Suite.Connections, Suite.BossRemoved)
+					end
+				end
 				local Chests = workspace:FindFirstChild("QuestChests")
 				if Chests ~= Suite.ChestFolder then
 					if Suite.ChestAdded then Suite.ChestAdded:Disconnect() end
