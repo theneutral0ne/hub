@@ -9,14 +9,14 @@ while not game:IsLoaded() or not Players.LocalPlayer or not Players.LocalPlayer:
 local Player = Players.LocalPlayer
 if Environment.AscendiaSuite then Environment.AscendiaSuite:Destroy() end
 local Suite = {
-	Version = "1.0.1", Flags = {}, Settings = {Quest = "Automatic", FarmDepth = 6.5, TravelSpeed = 20, SpeedMultiplier = 1.5, MeleeRange = 25, MaxTargets = 8, Fov = 180, HeadChance = 40, AimPlayers = false},
+	Version = "1.1.0", Flags = {}, Settings = {Quest = "Automatic", FarmDepth = 6.5, TravelSpeed = 20, SpeedMultiplier = 1, MeleeRange = 25, Fov = 180, HeadChance = 40, AimPlayers = false},
 	Native = {}, Hooks = {}, Connections = {}, Attributes = {}, Mobs = {}, Controls = {}, Labels = {}, Visited = {}, QuestChoices = {}, Failures = {},
-	Counts = {UseSent = 0, Allowed = 0, Rejected = 0, FireSent = 0, HitSent = 0, HitReplies = 0, ExplicitHitAccepts = 0, HpDecreases = 0, Redirected = 0, Queries = 0},
+	Counts = {UseSent = 0, Allowed = 0, Rejected = 0, FireSent = 0, HitSent = 0, HitReplies = 0, ExplicitHitAccepts = 0, HpDecreases = 0, Redirected = 0, Queries = 0, DashBypasses = 0, DashSent = 0, DashAllowed = 0, DashRejected = 0},
 	Status = "Loading native systems", CombatStatus = "Combat off", FarmStatus = "Quest farm off", LastReply = "None", NextAttack = 0, NextQuest = 0, NextEquip = 0,
 	SettingsFile = "ascendia-settings-" .. game.PlaceId .. "-" .. Player.UserId .. ".json"
 }
 Environment.AscendiaSuite = Suite
-local Bounds = {FarmDepth = {1, 50}, TravelSpeed = {5, 50}, SpeedMultiplier = {1, 3}, MeleeRange = {5, 60}, MaxTargets = {1, 32}, Fov = {30, 500}, HeadChance = {0, 100}}
+local Bounds = {FarmDepth = {1, 50}, TravelSpeed = {5, 50}, SpeedMultiplier = {1, 2}, MeleeRange = {5, 30}, Fov = {30, 500}, HeadChance = {0, 100}}
 if type(readfile) == "function" then
 	local Success, Text = pcall(readfile, Suite.SettingsFile)
 	if Success then
@@ -78,29 +78,18 @@ function Suite.RestoreAttribute(Self, Object, Key)
 end
 
 function Suite.UpdateOwnership(Self)
-	local Character = Player.Character
 	local Automatic = Self.Flags.Aura or Self.Flags.Quest or Self.Flags.Ranged
 	for _, Key in {"AutoM1", "AutoSkills"} do
 		if Automatic then Self:OwnAttribute(Player, Key, false) else Self:RestoreAttribute(Player, Key) end
 	end
-	if Automatic and Self.Flags.Faster and Self.Profile then
+	local Delay = Self:AttackDelay()
+	if Automatic and Self.Settings.SpeedMultiplier > 1 and Delay then
 		Self:OwnAttribute(Player, "DebugNoCooldowns", true)
-		Self:OwnAttribute(Player, "DebugAttackSpeed", math.max(0.05, Self.Profile.AttackSpeed / Self.Settings.SpeedMultiplier))
+		Self:OwnAttribute(Player, "DebugAttackSpeed", Delay)
+		if Self.LastAttackAt then Self.NextAttack = Self.LastAttackAt + Delay end
 	else
 		Self:RestoreAttribute(Player, "DebugNoCooldowns")
 		Self:RestoreAttribute(Player, "DebugAttackSpeed")
-	end
-	for Object, Saved in table.clone(Self.Attributes) do
-		if Object ~= Player and (Object ~= Character or not Self.Flags.Stamina) then
-			for Key in table.clone(Saved) do Self:RestoreAttribute(Object, Key) end
-		end
-	end
-	if Self.Flags.Stamina and Character then
-		Self:OwnAttribute(Player, "FreeSprint", true)
-		local Maximum = Character:GetAttribute("MaxStamina")
-		if type(Maximum) == "number" and Maximum > 0 then Self:OwnAttribute(Character, "Stamina", Maximum) end
-	else
-		Self:RestoreAttribute(Player, "FreeSprint")
 	end
 end
 
@@ -231,22 +220,8 @@ end
 function Suite.FarmPosition(Self, Target)
 	local TargetRoot = Self:Hostile(Target)
 	if not TargetRoot or not Self.Profile then return end
-	local Minimum, Maximum = 1, math.max(1, Self:Reach() - 0.5)
-	if not Self.Profile.Projectile and not Self.Flags.Extended then
-		local Character = Player.Character
-		local Scale = Character and Character:GetAttribute("BodyScale") or 1
-		Scale = math.max(1, type(Scale) == "number" and Scale or 1)
-		for _, Box in Self.Profile.Hitboxes or {} do
-			if Box.Type == "Blunt" and typeof(Box.Size) == "Vector3" then
-				local Offset = Box.Offset
-				local Position = typeof(Offset) == "CFrame" and Offset.Position or typeof(Offset) == "Vector3" and Offset or Vector3.new(0, 0, -4)
-				Minimum = math.max(Minimum, (-Position.Z - Box.Size.Z / 2) * Scale + 0.25)
-				Maximum = math.min(Maximum, (-Position.Z + Box.Size.Z / 2) * Scale - 0.5)
-			end
-		end
-	end
-	Maximum = math.max(0.5, Maximum)
-	local Depth = math.clamp(Self.Settings.FarmDepth, math.min(Minimum, Maximum), Maximum)
+	local Maximum = math.max(1, Self:Reach() - 0.5)
+	local Depth = math.clamp(Self.Settings.FarmDepth, 1, Maximum)
 	return TargetRoot.Position - Vector3.new(0, Depth, 0), Depth, TargetRoot
 end
 
@@ -395,7 +370,7 @@ function Suite.Weapon(Self)
 	if Name ~= Self.WeaponName then
 		Self.WeaponName = Name
 		Self.Profile = Name and Self.Native.Weapons.GetByName(Name) or nil
-		Self.Target, Self.ShotPart, Self.ProjectileSpeed = nil, nil, nil
+		Self.Target, Self.ShotPart, Self.ProjectileSpeed, Self.Timing, Self.LastAttackAt = nil, nil, nil, nil, nil
 		Self.NextAttack = 0
 	end
 	return Self.Profile
@@ -408,18 +383,15 @@ function Suite.Reach(Self)
 		local Range = math.max(1, Profile.Projectile.Range or 120)
 		return Self.Flags.Ranged and Range or math.min(Range * 0.7, 110)
 	end
-	if Self.Flags.Extended then return Self.Settings.MeleeRange end
-	local Reach = 0
-	for _, Box in Profile.Hitboxes or {} do
-		if typeof(Box.Size) == "Vector3" then
-			local Offset = Box.Offset
-			local Position = typeof(Offset) == "CFrame" and Offset.Position or typeof(Offset) == "Vector3" and Offset or Vector3.new(0, 0, -4)
-			Reach = math.max(Reach, -Position.Z + Box.Size.Z / 2)
-		end
-	end
-	local Character = Player.Character
-	local Scale = Character and Character:GetAttribute("BodyScale") or 1
-	return (Reach > 0 and Reach or 6) * math.max(1, type(Scale) == "number" and Scale or 1)
+	return math.clamp(Self.Settings.MeleeRange, 5, 30)
+end
+
+function Suite.AttackDelay(Self)
+	local Timing = Self.Timing
+	if not Timing or Timing.Character ~= Player.Character or Timing.Weapon ~= Self.WeaponName then return end
+	local Flow = Player:GetAttribute("Flow") or 0
+	local Interval = Timing.Interval * math.max(1 + Timing.Flow, 0.01) / math.max(1 + Flow, 0.01)
+	return math.max(0.05, Interval / math.clamp(Self.Settings.SpeedMultiplier, 1, 2))
 end
 
 function Suite.Attack(Self)
@@ -467,7 +439,8 @@ function Suite.Attack(Self)
 	end
 	Self.CombatStatus = Self.WeaponName .. " → " .. (Target:GetAttribute("MobType") or Target.Name) .. " · " .. math.floor(TargetHumanoid.Health) .. " HP"
 	if os.clock() < Self.NextAttack then return end
-	local Delay = Self.Flags.Faster and math.max(0.05, Profile.AttackSpeed / Self.Settings.SpeedMultiplier) or 0.08
+	local Delay = Self.Settings.SpeedMultiplier > 1 and Self:AttackDelay() or nil
+	Delay = Delay or 0.05
 	Self.NextAttack = os.clock() + Delay
 	Self.AttackCalling = true
 	local Success, Failure = pcall(Self.Native.Weapon.Use)
@@ -485,6 +458,7 @@ function Suite.Initialize(Self)
 	assert(Controllers and Data and Packages, "Native module folders have not loaded")
 	for Key, Module in {
 		Weapon = Controllers:WaitForChild("WeaponController", 20), Hitbox = Controllers:WaitForChild("HitboxController", 20), Menu = Controllers:WaitForChild("Menu", 20), Stand = Controllers:WaitForChild("Stand", 20),
+		Movement = Controllers:WaitForChild("MovementController", 20),
 		Weapons = Data:WaitForChild("Weapons", 20), Quests = Data:WaitForChild("Quests", 20), State = Packages:WaitForChild("StateService", 20), Net = Packages:WaitForChild("NetRay", 20)
 	} do
 		assert(Module, Key .. " module unavailable")
@@ -515,7 +489,7 @@ function Suite.Initialize(Self)
 	assert(Self.QuestRequest, "Quests request interface unavailable")
 	Self:InstallHooks()
 	Self.Ready = true
-	Self.Status = "Native controllers ready · experiments need live confirmation"
+	Self.Status = "Native controllers ready · ranged tests remain unverified"
 end
 
 function Suite.InstallHooks(Self)
@@ -549,17 +523,15 @@ function Suite.InstallHooks(Self)
 	local QueryWrapper = function(Character, Config, ...)
 		if Self.Dead or Character ~= Player.Character or not Self:CanAct() or not Self.Profile or Self.Profile.Projectile or not Self.NativeUntil or os.clock() > Self.NativeUntil or not (Self.Flags.Aura or Self.Flags.Quest) or type(Config) ~= "table" or Config.debugDuration ~= 0.3 then return OriginalQuery(Character, Config, ...) end
 		Self.Counts.Queries += 1
-		local Query = Config
-		if Self.Flags.Extended then
-			Query = table.clone(Config)
-			Query.size = Vector3.new(Self.Settings.MeleeRange * 2, Self.Settings.MeleeRange * 2, Self.Settings.MeleeRange * 2)
-			Query.offset = CFrame.new()
-		end
+		local Range = Self:Reach()
+		local Query = table.clone(Config)
+		Query.size = Vector3.new(Range * 2, Range * 2, Range * 2)
+		Query.offset = CFrame.new()
 		local Targets = OriginalQuery(Character, Query, ...)
 		local Root = Character:FindFirstChild("HumanoidRootPart")
 		local Eligible = {}
 		for _, Model in Targets do
-			if Self:Hostile(Model) and (not Self.Flags.Extended or (Self:Contact(Model, Root.Position) - Root.Position).Magnitude <= Self.Settings.MeleeRange) then table.insert(Eligible, Model) end
+			if Self:Hostile(Model) and (Self:Contact(Model, Root.Position) - Root.Position).Magnitude <= Range then table.insert(Eligible, Model) end
 		end
 		table.sort(Eligible, function(Left, Right)
 			if Left == Right then return false end
@@ -567,7 +539,7 @@ function Suite.InstallHooks(Self)
 			if Right == Self.Target then return false end
 			return (Self:Contact(Left, Root.Position) - Root.Position).Magnitude < (Self:Contact(Right, Root.Position) - Root.Position).Magnitude
 		end)
-		local Maximum = Self.Flags.Multi and Self.Settings.MaxTargets or 1
+		local Maximum = Self.Flags.Multi and 32 or 1
 		for Index = #Eligible, Maximum + 1, -1 do Eligible[Index] = nil end
 		return Eligible
 	end
@@ -575,16 +547,20 @@ function Suite.InstallHooks(Self)
 	table.insert(Self.Hooks, {Object = Hitbox, Key = "Spawn", Previous = OriginalQuery, Wrapper = QueryWrapper})
 	local OriginalRequest = RequestClass.Request
 	local RequestWrapper = function(Object, Data, ...)
-		if Self.Dead or Object.Name ~= "WeaponRequest" or type(Data) ~= "table" then return OriginalRequest(Object, Data, ...) end
-		local Action = Data.Request
+		if Self.Dead or (Object.Name ~= "WeaponRequest" and Object.Name ~= "Dodge") or type(Data) ~= "table" then return OriginalRequest(Object, Data, ...) end
+		local Action = Object.Name == "Dodge" and "Dodge" or Data.Request
+		local Started, Character, OwnCall = os.clock(), Player.Character, Self.AttackCalling == true
 		if Action == "Use" then
 			Self.Counts.UseSent += 1
-			if Self.AttackCalling then Self.NativeUntil = os.clock() + 3 end
+			if OwnCall then Self.NativeUntil = Started + 3; Self.LastAttackAt = Started end
 		elseif Action == "Fire" then
 			Self.Counts.FireSent += 1
 		elseif Action == "HitConfirm" then
 			Self.Counts.HitSent += 1
+		elseif Action == "Dodge" then
+			Self.Counts.DashSent += 1
 		end
+		local Sequence = Self.Counts.UseSent
 		local Promise = OriginalRequest(Object, Data, ...)
 		Promise:andThen(function(Reply)
 			if Self.Dead then return end
@@ -598,6 +574,10 @@ function Suite.InstallHooks(Self)
 				if Action == "Use" then
 					if Reply.allowed == true then
 						Self.Counts.Allowed += 1
+						if Reply.weapon == Self.WeaponName and Character == Player.Character and type(Reply.attackSpeed) == "number" and Reply.attackSpeed > 0 and Reply.attackSpeed < math.huge and (not Self.Timing or Sequence >= Self.Timing.Sequence) then
+							Self.Timing = {Weapon = Reply.weapon, Character = Character, Interval = Reply.attackSpeed, Flow = Player:GetAttribute("Flow") or 0, Sequence = Sequence}
+							if OwnCall and Self.Settings.SpeedMultiplier > 1 then Self.NextAttack = Started + Self:AttackDelay() end
+						end
 						if Reply.weapon == Self.WeaponName and type(Reply.projectileSpeed) == "number" then Self.ProjectileSpeed = Reply.projectileSpeed end
 					else
 						Self.Counts.Rejected += 1
@@ -605,6 +585,8 @@ function Suite.InstallHooks(Self)
 				elseif Action == "HitConfirm" then
 					Self.Counts.HitReplies += 1
 					if Reply.ok == true or Reply.allowed == true then Self.Counts.ExplicitHitAccepts += 1 end
+				elseif Action == "Dodge" then
+					if Reply.allowed == true then Self.Counts.DashAllowed += 1 else Self.Counts.DashRejected += 1 end
 				end
 			end
 		end, function(Failure)
@@ -614,6 +596,26 @@ function Suite.InstallHooks(Self)
 	end
 	RequestClass.Request = RequestWrapper
 	table.insert(Self.Hooks, {Object = RequestClass, Key = "Request", Previous = OriginalRequest, Wrapper = RequestWrapper})
+	local Movement = Self.Native.Movement
+	local OriginalDodge = Movement.Dodge
+	local DodgeWrapper = function(Controller, Direction, ...)
+		local Character = Controller.Character
+		if Self.Dead or not Self.Flags.Dash or Character ~= Player.Character or not Self:CanAct() then return OriginalDodge(Controller, Direction, ...) end
+		local Stamina = Character:GetAttribute("Stamina")
+		local Maximum = Character:GetAttribute("MaxStamina") or 100
+		local Bonus = Player:GetAttribute("DashStaminaBonus")
+		local Cost = Maximum * 0.15 * math.clamp(1 - (type(Bonus) == "number" and Bonus or 0), 0.25, 1)
+		if (Player:GetAttribute("CombatUntil") or 0) <= workspace:GetServerTimeNow() then Cost *= 0.5 end
+		if type(Stamina) ~= "number" or Stamina >= Cost then return OriginalDodge(Controller, Direction, ...) end
+		Self:OwnAttribute(Character, "Stamina", Cost)
+		local Results = table.pack(pcall(OriginalDodge, Controller, Direction, ...))
+		Self:RestoreAttribute(Character, "Stamina")
+		if not Results[1] then error(Results[2], 0) end
+		if Results[2] == true then Self.Counts.DashBypasses += 1 end
+		return table.unpack(Results, 2, Results.n)
+	end
+	Movement.Dodge = DodgeWrapper
+	table.insert(Self.Hooks, {Object = Movement, Key = "Dodge", Previous = OriginalDodge, Wrapper = DodgeWrapper})
 end
 
 function Suite.QuestStep(Self)
@@ -745,9 +747,9 @@ Library.RootGui.ScreenInsets = Enum.ScreenInsets.CoreUISafeInsets
 local Main = Window:Tab("Main")
 local Tests = Window:Tab("Tests")
 local Misc = Window:Tab("Misc")
+Main:Section("Kill aura")
 for _, Row in {
-	{"Aura", "Kill aura (equipped weapon)", Main}, {"Quest", "Quest autofarm", Main}, {"Faster", "Test faster attacks", Tests}, {"Extended", "Test extended melee range", Tests},
-	{"Multi", "Test multi-target melee", Tests}, {"Ranged", "Test ranged aura", Tests}, {"Silent", "Test silent aim", Tests}, {"Stamina", "Test infinite stamina (local gates)", Tests}
+	{"Aura", "Kill aura (equipped weapon)", Main}, {"Multi", "Multi target", Main}, {"Ranged", "Test ranged aura", Tests}, {"Silent", "Test silent aim", Tests}, {"Dash", "Infinite dash", Misc}
 } do
 	local Key, Label, Tab = table.unpack(Row)
 	Suite.Flags[Key] = false
@@ -755,7 +757,14 @@ for _, Row in {
 		Suite.Target, Suite.ShotPart = nil, nil
 	end)
 end
+for _, Row in {{"SpeedMultiplier", "Attack speed", 1, 2, 0.1, 1}, {"MeleeRange", "Range (melee studs)", 5, 30, 1, 0}} do
+	local Key, Label, Minimum, Maximum, Step, Decimals = table.unpack(Row)
+	Suite.Controls[Key] = Main:Slider(Label, {location = Suite.Settings, flag = Key, default = Suite.Settings[Key], min = Minimum, max = Maximum, step = Step, decimals = Decimals, precise = true}, function() Suite.SaveAt = os.clock() + 0.5 end)
+end
+Main:Label("Attack speed multiplies your native buffed speed. 1x keeps normal timing. Melee range and multi target also apply to quest farming.", {height = 65, textSize = 11})
 Main:Section("Quest selection")
+Suite.Flags.Quest = false
+Suite.Controls.Quest = Main:Toggle("Quest autofarm", {location = Suite.Flags, flag = "Quest", default = false}, function() Suite.Target, Suite.ShotPart = nil, nil end)
 Suite.Controls.QuestChoice = Main:Dropdown("Quest", {flag = "QuestChoice", list = {"Automatic"}}, function(Value)
 	if not Suite.CatalogApplied then return end
 	Suite.Settings.Quest = Value
@@ -769,23 +778,24 @@ Suite.Labels.Combat = Main:Label(Suite.CombatStatus, {height = 45, textSize = 11
 Suite.Labels.Farm = Main:Label(Suite.FarmStatus, {height = 65, textSize = 11})
 Tests:Section("Experimental settings")
 for _, Row in {
-	{"SpeedMultiplier", "Attack speed multiplier", 1, 3, 0.1, 1}, {"MeleeRange", "Melee range (studs)", 5, 60, 1, 0}, {"MaxTargets", "Maximum melee targets", 1, 32, 1, 0},
 	{"Fov", "Silent aim circle radius", 30, 500, 1, 0}, {"HeadChance", "Head targeting chance %", 0, 100, 1, 0}
 } do
 	local Key, Label, Minimum, Maximum, Step, Decimals = table.unpack(Row)
 	Suite.Controls[Key] = Tests:Slider(Label, {location = Suite.Settings, flag = Key, default = Suite.Settings[Key], min = Minimum, max = Maximum, step = Step, decimals = Decimals, precise = true}, function() Suite.SaveAt = os.clock() + 0.5 end)
 end
 Tests:Toggle("Silent aim: include enemy players", {location = Suite.Settings, flag = "AimPlayers", default = Suite.Settings.AimPlayers}, function() Suite.SaveAt = os.clock() + 0.5 end)
-Tests:Label("Ranged test uses full projectile range; normal aura keeps native acquisition limits. Speed/range/multi-target and stamina need server confirmation. Silent aim keeps the camera unchanged and uses weapon speed/gravity.", {height = 95, textSize = 11})
+Tests:Label("Ranged tests remain unverified. Ranged aura uses full projectile range; normal aura keeps native acquisition limits. Silent aim keeps the camera unchanged and uses weapon speed/gravity.", {height = 85, textSize = 11})
 Suite.Labels.Tests = Tests:Label("No test requests yet", {height = 100, textSize = 11})
 Suite.Labels.Status = Misc:Label(Suite.Status, {height = 75, textSize = 11})
 Misc:Button("Copy diagnostics", function()
 	local Character = Player.Character
-	local Text = "Ascendia " .. Suite.Version .. "\n" .. Suite.Status .. "\n" .. Suite.CombatStatus .. "\n" .. Suite.FarmStatus .. "\nWeapon: " .. tostring(Suite.WeaponName) .. "\nCounts: " .. HttpService:JSONEncode(Suite.Counts) .. "\nLast reply: " .. Suite.LastReply .. "\nAim: " .. HttpService:JSONEncode(Suite.LastAim or {}) .. "\nStamina (local): " .. tostring(Character and Character:GetAttribute("Stamina")) .. "/" .. tostring(Character and Character:GetAttribute("MaxStamina")) .. "\nFailures: " .. HttpService:JSONEncode(Suite.Failures) .. "\nHP decreases are observed replication, not attribution. Server bypasses have not been verified."
+	local Timing = Suite.Timing
+	local Text = "Ascendia " .. Suite.Version .. "\n" .. Suite.Status .. "\n" .. Suite.CombatStatus .. "\n" .. Suite.FarmStatus .. "\nWeapon: " .. tostring(Suite.WeaponName) .. "\nNative swing interval: " .. tostring(Timing and Timing.Interval) .. "s; multiplier " .. Suite.Settings.SpeedMultiplier .. "x\nCounts: " .. HttpService:JSONEncode(Suite.Counts) .. "\nLast reply: " .. Suite.LastReply .. "\nAim: " .. HttpService:JSONEncode(Suite.LastAim or {}) .. "\nStamina: " .. tostring(Character and Character:GetAttribute("Stamina")) .. "/" .. tostring(Character and Character:GetAttribute("MaxStamina")) .. "\nFailures: " .. HttpService:JSONEncode(Suite.Failures) .. "\nHP decreases are observed replication, not attribution. Ranged tests remain unverified."
 	if setclipboard then setclipboard(Text) else print(Text) end
 end)
 Misc:Button("Stop all", function() for Key in Suite.Flags do Suite.Controls[Key]:Set(false) end end)
 Misc:Button("Unload", function() Suite:Destroy() end)
+Misc:Label("Infinite dash bypasses the native dash stamina gate only. It keeps normal dash cooldowns and does not refill stamina for abilities.", {height = 65, textSize = 11})
 Misc:Label("Right Shift / Right Control toggles this window. Settings save where file APIs are supported. Automation always starts off.", {height = 65, textSize = 11})
 Suite.Overlay = Instance.new("ScreenGui")
 Suite.Overlay.Name = "AscendiaOverlay"
