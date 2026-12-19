@@ -10,7 +10,7 @@ local Player = Players.LocalPlayer
 local Previous = Environment.AscendiaSuite
 if Previous then Previous:Destroy() end
 local Suite = {
-	Version = "1.9.0", Flags = {}, Settings = {Quest = "Automatic", FarmDepth = 6.5, TravelSpeed = 20, SpeedMultiplier = 1, MeleeRange = 25, RangedSpeedMultiplier = 1, FarmBuffs = true},
+	Version = "1.10.0", Flags = {}, Settings = {Quest = "Automatic", FarmDepth = 6.5, TravelSpeed = 20, SpeedMultiplier = 1, MeleeRange = 25, RangedSpeedMultiplier = 1, FarmBuffs = true},
 	Native = {}, Hooks = {}, Connections = {}, Attributes = {}, Mobs = {}, Controls = {}, Labels = {}, Visited = {}, QuestChoices = {}, Failures = {}, QuestBackoff = {}, QuestReceipts = {}, Rates = {Sent = {}, Allowed = {}, Hits = {}},
 	Counts = {UseSent = 0, Allowed = 0, Rejected = 0, FireSent = 0, HitSent = 0, HitReplies = 0, ExplicitHitAccepts = 0, HpDecreases = 0, Redirected = 0, Queries = 0, DashBypasses = 0, DashSent = 0, DashAllowed = 0, DashRejected = 0, UseAttempts = 0, LocalGates = 0},
 	Chests = {}, Buffs = Previous and Previous.Buffs or {}, ChestStatus = "Chest collection off", BuffStatus = "Farm buffs off",
@@ -568,11 +568,15 @@ function Suite.Weapon(Self)
 	local Equipment = Data and Data:FindFirstChild("Equipment")
 	local Equipped = Equipment and Equipment:FindFirstChild("Weapon")
 	local Name = Equipped and Equipped.Value
-	if Name ~= Self.WeaponName then
+	local Character = Player.Character
+	local Form = Character and Character:GetAttribute("StandOut")
+	if Name ~= Self.WeaponName or Character ~= Self.WeaponCharacter or Form ~= Self.WeaponForm then
 		Self.WeaponName = Name
+		Self.WeaponCharacter, Self.WeaponForm = Character, Form
+		Self.WeaponRevision = (Self.WeaponRevision or 0) + 1
 		Self.Profile = Name and Self.Native.Weapons.GetByName(Name) or nil
 		Self.Target, Self.ShotPart, Self.ProjectileSpeed, Self.Timing, Self.LastAttackAt = nil, nil, nil, nil, nil
-		Self.NextAttack = 0
+		Self.NativeUntil, Self.LastAim, Self.NextAttack, Self.NextEquip = nil, nil, 0, 0
 		for _, History in Self.Rates do table.clear(History) end
 	end
 	return Self.Profile
@@ -619,6 +623,7 @@ function Suite.Attack(Self)
 	if not Self:CanAct() then Self.Target = nil; Self.CombatStatus = "Paused: character or menu state"; return end
 	local Profile = Self:Weapon()
 	if not Profile then Self.Target = nil; Self.CombatStatus = "Equip a weapon"; return end
+	if (Character:GetAttribute("StandOut") == "DemonMark") ~= (Self.WeaponName == "DemonClaws") or Self.WeaponName == "DemonClaws" and Character:GetAttribute("StandSummoned") ~= true then Self.Target, Self.ShotPart = nil, nil; Self.CombatStatus = "Waiting for Demon Mark equipment replication"; return end
 	for _, Entry in Self.Buffs do if Entry.Character == Character and Entry.Pending then Self.CombatStatus = "Waiting for farm buff state"; return end end
 	local Automatic = Self.Flags.Aura or Self.Flags.Quest or Self.Flags.Boss
 	if not Automatic then Self.Target = nil; Self.CombatStatus = "Combat off"; return end
@@ -796,7 +801,7 @@ function Suite.InstallHooks(Self)
 		end
 		if Self.Dead or (Object.Name ~= "WeaponRequest" and Object.Name ~= "Dodge") or type(Data) ~= "table" then return OriginalRequest(Object, Data, ...) end
 		local Action = Object.Name == "Dodge" and "Dodge" or Data.Request
-		local Started, Character, OwnCall = os.clock(), Player.Character, Self.AttackCalling == true
+		local Started, Character, OwnCall, Revision = os.clock(), Player.Character, Self.AttackCalling == true, Self.WeaponRevision
 		if Action == "Use" then
 			Self.Counts.UseSent += 1
 			table.insert(Self.Rates.Sent, Started)
@@ -824,11 +829,11 @@ function Suite.InstallHooks(Self)
 					if Reply.allowed == true then
 						Self.Counts.Allowed += 1
 						table.insert(Self.Rates.Allowed, os.clock())
-						if Reply.weapon == Self.WeaponName and Character == Player.Character and type(Reply.attackSpeed) == "number" and Reply.attackSpeed > 0 and Reply.attackSpeed < math.huge and (not Self.Timing or Sequence >= Self.Timing.Sequence) then
+						if Reply.weapon == Self.WeaponName and Character == Player.Character and Revision == Self.WeaponRevision and type(Reply.attackSpeed) == "number" and Reply.attackSpeed > 0 and Reply.attackSpeed < math.huge and (not Self.Timing or Sequence >= Self.Timing.Sequence) then
 							Self.Timing = {Weapon = Reply.weapon, Character = Character, Interval = Reply.attackSpeed, Flow = Player:GetAttribute("Flow") or 0, Spine = Character:GetAttribute("SpineImplant") == true, Sequence = Sequence}
 							if OwnCall and Self:SpeedScale() > 1 then Self.NextAttack = Started + Self:AttackDelay() end
 						end
-						if Reply.weapon == Self.WeaponName and type(Reply.projectileSpeed) == "number" then Self.ProjectileSpeed = Reply.projectileSpeed end
+						if Reply.weapon == Self.WeaponName and Character == Player.Character and Revision == Self.WeaponRevision and type(Reply.projectileSpeed) == "number" then Self.ProjectileSpeed = Reply.projectileSpeed end
 					else
 						Self.Counts.Rejected += 1
 					end
@@ -1568,24 +1573,27 @@ function Suite.BuffStep(Self, Stopping)
 	if not Self.Ready or not Character then return end
 	local Skills, Data = Self.Native.Skills, Self.Native.SkillData
 	local TargetRoot, TargetHumanoid = Self:Hostile(Self.FarmTarget)
-	local Combat = not Stopping and (Self.Flags.Quest or Self.Flags.Boss) and Self.Settings.FarmBuffs and not Self.ChestTarget and Self:CanAct() and TargetRoot and TargetHumanoid.Health > 1 and Self.Travel and Self.Travel.GroundY and Root.Position.Y + Self:Cover() <= Self.Travel.GroundY + 0.05 and (Self:Contact(Self.FarmTarget, Root.Position) - Root.Position).Magnitude <= Self:Reach()
+	local Travel = Self.Travel
+	local Positioned = Travel and (Travel.Above and Travel.Target == Self.FarmTarget and (Root.Position - Travel.Point).Magnitude <= 1.5 or not Travel.Above and Travel.GroundY and Root.Position.Y + Self:Cover() <= Travel.GroundY + 0.05)
+	local Combat = not Stopping and (Self.Flags.Quest or Self.Flags.Boss) and Self.Settings.FarmBuffs and not Self.ChestTarget and Self:CanAct() and TargetRoot and TargetHumanoid.Health > 1 and Positioned and (Self:Contact(Self.FarmTarget, Root.Position) - Root.Position).Magnitude <= Self:Reach() and not Self:TowerOccupied(Self.FarmTarget:GetAttribute("MobType"), TargetRoot.Position, Self.FarmTarget)
 	if Combat then Self.BuffCombatAt = os.clock() end
 	local Status = {}
-	for _, Id in {"KarmaAwakening", "SpineImplant"} do
+	for _, Id in {"KarmaAwakening", "SpineImplant", "DemonMark"} do
 		local Definition = Data.Get(Id)
 		local Entry = Self.Buffs[Id]
 		if not Entry or Entry.Character ~= Character then Entry = {Character = Character, Next = 0}; Self.Buffs[Id] = Entry end
 		local Active = Character:GetAttribute(Definition.ToggleAttribute) == true
+		if Id == "DemonMark" then Active = Active and Character:GetAttribute("StandOut") == Id end
 		if Entry.Pending then
 			if Active == Entry.Pending.On then
 				Entry.Owned = Entry.Pending.On
-				if not Entry.Pending.On then Entry.Next = math.max(Entry.Next, os.clock() + 8) end
+				if not Entry.Pending.On and Id ~= "DemonMark" then Entry.Next = math.max(Entry.Next, os.clock() + 8) end
 				Entry.Pending = nil
 			elseif os.clock() >= Entry.Pending.Until then
 				Entry.Pending, Entry.Next = nil, os.clock() + 8
 			end
 		end
-		if Entry.Owned and not Active and not Entry.Pending then Entry.Owned, Entry.Next = false, os.clock() + 8 end
+		if Entry.Owned and not Active and not Entry.Pending then Entry.Owned, Entry.Next = false, os.clock() + (Id == "DemonMark" and 0 or 8) end
 		local Desired = Active
 		local Health = Humanoid.Health / math.max(1, Humanoid.MaxHealth)
 		local Stamina = (Character:GetAttribute("Stamina") or 0) / math.max(1, Character:GetAttribute("MaxStamina") or 100)
@@ -1594,13 +1602,16 @@ function Suite.BuffStep(Self, Stopping)
 		local Idle = os.clock() - (Self.BuffCombatAt or -math.huge)
 		if Active and Entry.Owned then
 			if Stopping or not (Self.Flags.Quest or Self.Flags.Boss) or not Self.Settings.FarmBuffs then Desired = false
-			elseif Id == "KarmaAwakening" then Desired = Combat or Idle < 1.5
+			elseif Id == "KarmaAwakening" or Id == "DemonMark" then Desired = Combat or Idle < 1.5
 			else Desired = Stamina > math.max(Definition.MinStamina, Definition.StaminaDrain * 2) and (Combat or Idle < 8) end
-			if not Desired and Health <= Cost + 0.05 then Desired = true; table.insert(Status, Definition.Name .. ": health too low for safe deactivation") end
-		elseif not Active and Combat and Skills.Has(Id) and not Skills.IsDisabled(Id) and not Data.LockedByForm(Character, Id) and (not Definition.Lineage or Definition.Lineage == Player:GetAttribute("Lineage")) then
+			if not Desired and Cost > 0 and Health <= Cost + 0.05 then Desired = true; table.insert(Status, Definition.Name .. ": health too low for safe deactivation") end
+		elseif not Active and Combat and Skills.Has(Id) and not Skills.IsDisabled(Id) and not Data.LockedByForm(Character, Id) and (not Definition.Lineage or Definition.Lineage == Player:GetAttribute("Lineage")) and (not Definition.Blessing or Definition.Blessing == Player:GetAttribute("Blessing")) then
 			if Id == "KarmaAwakening" then
 				local Time, Maximum = Player:GetAttribute(Definition.MeterTime), Player:GetAttribute(Definition.MeterMax)
 				Desired = type(Time) == "number" and type(Maximum) == "number" and Time >= math.max(Definition.MinTime, Maximum * 0.5)
+			elseif Id == "DemonMark" then
+				local Time, Maximum = Player:GetAttribute(Definition.MeterTime), Player:GetAttribute(Definition.MeterMax)
+				Desired = Character:GetAttribute("StandOut") == nil and Character:GetAttribute("StandSummoned") ~= true and type(Time) == "number" and type(Maximum) == "number" and Maximum >= Definition.MeterMin and Time >= Definition.MeterMin and (Self:Contact(Self.FarmTarget, Root.Position) - Root.Position).Magnitude <= math.clamp(Self.Settings.MeleeRange, 5, 30)
 			else
 				Desired = not Character:GetAttribute("HeavenlyRestriction") and Character:GetAttribute("BlessingForm") ~= "HeavenlyRestriction" and Health >= math.max(0.8, Cost * 2 + 0.25) and Stamina >= 0.9 and (Player:GetAttribute("SpineImplantReadyAt") or 0) <= workspace:GetServerTimeNow()
 			end
@@ -1613,7 +1624,11 @@ function Suite.BuffStep(Self, Stopping)
 			if not Entry.Sent then Entry.Pending, Entry.Next = nil, os.clock() + 1 end
 			if not Success then Entry.Pending = nil; Self.Failures.Buffs = tostring(Failure) end
 		end
-		if Active then table.insert(Status, Definition.Name .. (Entry.Owned and " managed" or " manually active")) end
+		if Active then
+			table.insert(Status, Definition.Name .. (Entry.Owned and " managed" or " manually active") .. (Id == "DemonMark" and " · " .. string.format("%.1fs", Player:GetAttribute(Definition.MeterTime) or 0) or ""))
+		elseif Id == "DemonMark" and Skills.Has(Id) and (Self.Flags.Quest or Self.Flags.Boss) and Self.Settings.FarmBuffs then
+			table.insert(Status, Entry.Pending and (Entry.Pending.On and "Demon Mark activating" or "Demon Mark dismissing") or "Demon Mark · meter " .. string.format("%.1f/%.0fs", Player:GetAttribute(Definition.MeterTime) or 0, Definition.MeterMin) .. " needed · cooldown " .. string.format("%.1fs", Skills.GetCooldown(Id)))
+		end
 	end
 	Self.BuffStatus = #Status > 0 and table.concat(Status, " · ") or (Self.Flags.Quest or Self.Flags.Boss) and Self.Settings.FarmBuffs and "Farm buffs waiting for combat or recovery" or "Farm buffs off"
 end
@@ -1659,7 +1674,7 @@ for _, Row in {{"SpeedMultiplier", "Attack speed", 1, 2, 0.1, 1}, {"MeleeRange",
 end
 Main:Label("Attack speed multiplies your native buffed speed. 1x keeps normal timing. Melee range and multi target also apply to both farms.", {height = 65, textSize = 11})
 Main:Section("Farming")
-Suite.Controls.FarmBuffs = Main:Toggle("Use Karma / Spine when farming", {location = Suite.Settings, flag = "FarmBuffs", default = Suite.Settings.FarmBuffs}, function() Suite.SaveAt = os.clock() + 0.5 end)
+Suite.Controls.FarmBuffs = Main:Toggle("Use Karma / Spine / Demon Mark", {location = Suite.Settings, flag = "FarmBuffs", default = Suite.Settings.FarmBuffs}, function() Suite.SaveAt = os.clock() + 0.5 end)
 Suite.Flags.Boss = false
 Suite.Controls.Boss = Main:Toggle("Boss farm", {location = Suite.Flags, flag = "Boss", default = false}, function() Suite:CancelRootHalls(); Suite.BossFocus, Suite.FarmTarget, Suite.FarmMob, Suite.Target = nil, nil, nil, nil end)
 Suite.Flags.Quest = false
@@ -1687,7 +1702,7 @@ Suite.Controls.RangedSpeedTest = Tests:Toggle("Test faster ranged attacks", {loc
 Suite.Controls.RangedSpeedMultiplier = Tests:Slider("Ranged attack speed", {location = Suite.Settings, flag = "RangedSpeedMultiplier", default = Suite.Settings.RangedSpeedMultiplier, min = 1, max = 3, precise = true, step = 0.1, decimals = 1}, function() Suite.SaveAt = os.clock() + 0.5 end)
 Tests:Label("Enable kill aura or either farm to use this test. Ranged weapons use their full projectile range. This changes requested cadence; allowed attacks and damage still depend on the server.", {height = 85, textSize = 11})
 Misc:Label("Collects only your owned quest chests and pauses quest travel while approaching. Opens through the native chest request, including the reveal stage.", {height = 75, textSize = 11})
-Main:Label("Karma saves its meter between fights. Spine waits for high health/stamina, stays on between nearby enemies, and switches off before stamina runs dry. Its native health penalty still applies.", {height = 85, textSize = 11})
+Main:Label("Karma saves its meter between fights. Spine waits for health/stamina and switches off before stamina runs dry; its health penalty still applies. Demon Mark uses claws in melee range, rests between fights, and returns to your weapon while its meter or cooldown recovers.", {height = 115, textSize = 11})
 Suite.Labels.Chests = Misc:Label(Suite.ChestStatus, {height = 55, textSize = 11})
 Suite.Labels.Buffs = Main:Label(Suite.BuffStatus, {height = 65, textSize = 11})
 Suite.Labels.Tests = Tests:Label("No test requests yet", {height = 100, textSize = 11})
