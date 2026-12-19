@@ -10,7 +10,7 @@ local Player = Players.LocalPlayer
 local Previous = Environment.AscendiaSuite
 if Previous then Previous:Destroy() end
 local Suite = {
-	Version = "1.4.0", Flags = {}, Settings = {Quest = "Automatic", FarmDepth = 6.5, TravelSpeed = 20, SpeedMultiplier = 1, MeleeRange = 25, RangedSpeedMultiplier = 1, FarmBuffs = true},
+	Version = "1.5.0", Flags = {}, Settings = {Quest = "Automatic", FarmDepth = 6.5, TravelSpeed = 20, SpeedMultiplier = 1, MeleeRange = 25, RangedSpeedMultiplier = 1, FarmBuffs = true},
 	Native = {}, Hooks = {}, Connections = {}, Attributes = {}, Mobs = {}, Controls = {}, Labels = {}, Visited = {}, QuestChoices = {}, Failures = {}, QuestBackoff = {}, QuestReceipts = {}, Rates = {Sent = {}, Allowed = {}, Hits = {}},
 	Counts = {UseSent = 0, Allowed = 0, Rejected = 0, FireSent = 0, HitSent = 0, HitReplies = 0, ExplicitHitAccepts = 0, HpDecreases = 0, Redirected = 0, Queries = 0, DashBypasses = 0, DashSent = 0, DashAllowed = 0, DashRejected = 0, UseAttempts = 0, LocalGates = 0},
 	Chests = {}, Buffs = Previous and Previous.Buffs or {}, ChestStatus = "Chest collection off", BuffStatus = "Farm buffs off",
@@ -227,10 +227,10 @@ function Suite.Move(Self, Point, Face, Target, UndergroundDepth)
 	local Travel = Self.Travel
 	if UndergroundDepth then
 		if not Travel.Underground or Travel.Target ~= Target or not Target and (Point - Travel.Point).Magnitude > 1 then
-			local Ground = Self:GroundY(Root.Position, Root.Position.Y + math.max(Travel.Depth or 0, UndergroundDepth)) or Root.Position.Y
-			Travel.ProbeTop = math.max(Travel.ProbeTop or Ground, Ground)
-			Travel.CruiseY = math.min(Root.Position.Y, Point.Y, Ground - 6.5)
-			Travel.Stage = "Down"
+			local Ground = Self:GroundY(Root.Position, Root.Position.Y + math.max(Travel.Depth or 0, UndergroundDepth))
+			Travel.ProbeTop = math.max(Travel.ProbeTop or Root.Position.Y, Ground or Root.Position.Y)
+			Travel.CruiseY = math.min(Root.Position.Y, Point.Y, Ground and Ground - 6.5 or math.huge)
+			Travel.Stage = Self.Flags.CFrameTeleport and "Teleport" or "Down"
 			Travel.ProbeAt = nil
 		end
 		Travel.Depth, Travel.Below = UndergroundDepth, true
@@ -380,6 +380,12 @@ function Suite.StepTravel(Self, Delta)
 	Travel.Reason = nil
 	local Goal = Travel.Point
 	local Clearance = math.max(Travel.Target and 0 or 6.5, Self:Cover())
+	local Teleport = Self.Flags.CFrameTeleport == true
+	if Travel.Teleport ~= Teleport then
+		Travel.Teleport, Travel.ProbeAt = Teleport, nil
+		Travel.Stage = Teleport and "Teleport" or Travel.Underground and "Down" or nil
+		Travel.CruiseY = math.min(Travel.CruiseY or Travel.Root.Position.Y, Travel.Root.Position.Y, Goal.Y)
+	end
 	if Travel.Underground then
 		local Offset = Vector3.new(Goal.X - Travel.Root.Position.X, 0, Goal.Z - Travel.Root.Position.Z)
 		local Horizontal = Offset.Magnitude
@@ -394,39 +400,40 @@ function Suite.StepTravel(Self, Delta)
 		end
 		if not Travel.GoalY and Horizontal < 128 then Self:Stream(Vector3.new(Goal.X, Travel.Surface, Goal.Z)) end
 		if Travel.GoalY then Goal = Vector3.new(Goal.X, math.min(Goal.Y, Travel.GoalY - Clearance), Goal.Z) else Goal = Vector3.new(Goal.X, math.min(Goal.Y, Travel.Root.Position.Y, Travel.CruiseY), Goal.Z) end
-		local Following = Travel.Target ~= nil and Horizontal <= 4
-		local Ceiling = math.min(Travel.GroundY or math.huge, Travel.AheadY or math.huge) - math.max(Clearance, Following and 0 or 6.5)
-		if Horizontal > 0.05 and (Travel.Root.Position.Y > Ceiling + 0.05 or Travel.Stage == "Up" and not Following) then
-			Travel.CruiseY = math.min(Travel.CruiseY, Goal.Y, Ceiling)
-			Travel.Stage = "Down"
+		if not Teleport then
+			local Following = Travel.Target ~= nil and Horizontal <= 4
+			local Ceiling = math.min(Travel.GroundY or math.huge, Travel.AheadY or math.huge) - math.max(Clearance, Following and 0 or 6.5)
+			if Horizontal > 0.05 and (Travel.Root.Position.Y > Ceiling + 0.05 or Travel.Stage == "Up" and not Following) then
+				Travel.CruiseY = math.min(Travel.CruiseY, Goal.Y, Ceiling)
+				Travel.Stage = "Down"
+			end
+			if Travel.Stage == "Down" and Travel.Root.Position.Y <= Travel.CruiseY + 0.05 then Travel.Stage = "Across" end
+			if Travel.Stage == "Across" and Horizontal <= 0.05 and Travel.GoalY then Travel.Stage = "Up" end
+			if Travel.Stage == "Down" then Goal = Vector3.new(Travel.Root.Position.X, Travel.CruiseY, Travel.Root.Position.Z) elseif Travel.Stage == "Across" then Goal = Vector3.new(Goal.X, Travel.CruiseY, Goal.Z) end
 		end
-		if Travel.Stage == "Down" and Travel.Root.Position.Y <= Travel.CruiseY + 0.05 then Travel.Stage = "Across" end
-		if Travel.Stage == "Across" and Horizontal <= 0.05 and Travel.GoalY then Travel.Stage = "Up" end
-		if Travel.Stage == "Down" then Goal = Vector3.new(Travel.Root.Position.X, Travel.CruiseY, Travel.Root.Position.Z) elseif Travel.Stage == "Across" then Goal = Vector3.new(Goal.X, Travel.CruiseY, Goal.Z) end
 	end
 	local Offset = Goal - Travel.Root.Position
 	local Distance = Offset.Magnitude
-	if Distance <= 0.05 then Travel.Reason = "Holding position" end
+	if Distance <= 0.05 then Travel.Reason = Travel.Underground and not Travel.GoalY and "Loading destination terrain" or "Holding position" end
 	local Position = Travel.Root.Position
-	if Distance > 0.05 then Position += Offset.Unit * math.min(Distance, Self.Settings.TravelSpeed * math.min(Delta, 0.1)) end
-	if Travel.Underground then
+	if Teleport then Position = Goal elseif Distance > 0.05 then Position += Offset.Unit * math.min(Distance, Self.Settings.TravelSpeed * math.min(Delta, 0.1)) end
+	if Teleport and not Travel.GoalY and Travel.Underground then Travel.Reason = "Loading destination terrain"; Self:Stream(Vector3.new(Goal.X, Travel.Surface, Goal.Z)) end
+	if Travel.Underground and not Teleport then
 		local Horizontal = Vector3.new(Position.X - Travel.Root.Position.X, 0, Position.Z - Travel.Root.Position.Z).Magnitude
 		if Horizontal > 0.05 then
 			local Steps = math.ceil(Horizontal / 4)
 			for Index = 1, Steps do
 				local Sample = Travel.Root.Position:Lerp(Position, Index / Steps)
 				local Ground = Self:TravelGround(Sample, math.max(Travel.Root.Position.Y + (Travel.Depth or 0), Sample.Y, Travel.Surface))
-				if not Ground or Sample.Y > Ground - Clearance then
-					if not Ground then
-						Travel.Reason = "Waiting for map terrain"
-						Self:Stream(Vector3.new(Sample.X, Travel.ProbeTop, Sample.Z))
-					else
-						Travel.Reason = "Descending below terrain"
-						Travel.CruiseY = math.min(Travel.CruiseY, Ground - Clearance)
-						Travel.Stage = "Down"
-					end
+				if not Ground then
+					Travel.Reason = "Crossing open span"
+					Self:Stream(Vector3.new(Sample.X, Travel.ProbeTop, Sample.Z))
+				elseif Sample.Y > Ground - Clearance then
+					Travel.Reason = "Descending below terrain"
+					Travel.CruiseY = math.min(Travel.CruiseY, Ground - Clearance)
+					Travel.Stage = "Down"
 					Position = Travel.Root.Position
-					if Ground then Position -= Vector3.new(0, math.min(math.max(0, Position.Y - Travel.CruiseY), Self.Settings.TravelSpeed * math.min(Delta, 0.1)), 0) end
+					Position -= Vector3.new(0, math.min(math.max(0, Position.Y - Travel.CruiseY), Self.Settings.TravelSpeed * math.min(Delta, 0.1)), 0)
 					break
 				end
 			end
@@ -836,12 +843,11 @@ function Suite.BossChoice(Self, Root)
 			Self.BossCleared[Previous.Timer] = Previous.Timer:GetAttribute("RespawnAt") or 0
 		end
 	end
-	local Choices, Loaded = {}, {}
+	local Best, Cost, Loaded = nil, nil, {}
 	for Model in Self.Mobs do
 		local Part = Self:Hostile(Model)
 		local Mob = Model:GetAttribute("MobType")
-		local Profile = Part and Self:BossProfile(Mob)
-		if Profile then
+		if Part and Self:BossProfile(Mob) then
 			local Timer, Distance
 			for Entry in Self.BossTimers do
 				local Position = Entry:GetAttribute("Position")
@@ -853,25 +859,21 @@ function Suite.BossChoice(Self, Root)
 			if Timer then Loaded[Timer] = true end
 			local Goal, Reason = Self:FarmPosition(Model)
 			if Goal or Reason == "Terrain has not loaded" then
-				table.insert(Choices, {Mob = Mob, Model = Model, Timer = Timer, Position = Part.Position, Profile = Profile})
+				local Same = Previous and (Previous.Model == Model or Timer and Previous.Timer == Timer)
+				local Value = Same and -1 or (Part.Position - Root.Position).Magnitude
+				if not Cost or Value < Cost then Best, Cost = {Mob = Mob, Model = Model, Timer = Timer, Position = Part.Position}, Value end
 			end
 		end
 	end
 	for Timer in Self.BossTimers do
 		local Mob, Position = Timer:GetAttribute("MobType"), Timer:GetAttribute("Position")
-		local Profile = Self:BossProfile(Mob)
 		local Alive, Respawn = Timer:GetAttribute("Alive"), Timer:GetAttribute("RespawnAt") or 0
 		local Cleared = Self.BossCleared[Timer]
 		if Cleared and (Alive == false or Respawn ~= Cleared) then Self.BossCleared[Timer] = nil; Cleared = nil end
-		if Profile and not Loaded[Timer] and not Cleared and typeof(Position) == "Vector3" and (Alive == true or not Timer:GetAttribute("NoRespawn") and Respawn > 0 and Respawn <= workspace:GetServerTimeNow()) then
-			table.insert(Choices, {Mob = Mob, Timer = Timer, Position = Position, Profile = Profile})
+		if not Loaded[Timer] and not Cleared and typeof(Position) == "Vector3" and (Alive == true or not Timer:GetAttribute("NoRespawn") and Respawn > 0 and Respawn <= workspace:GetServerTimeNow()) and Self:BossProfile(Mob) then
+			local Value = Previous and Previous.Timer == Timer and -1 or (Position - Root.Position).Magnitude
+			if not Cost or Value < Cost then Best, Cost = {Mob = Mob, Timer = Timer, Position = Position}, Value end
 		end
-	end
-	local Best, Cost
-	for _, Choice in Choices do
-		local Same = Previous and (Choice.Model and Choice.Model == Previous.Model or Choice.Timer and Choice.Timer == Previous.Timer)
-		local Value = Same and -1 or (Choice.Position - Root.Position).Magnitude
-		if not Cost or Value < Cost then Best, Cost = Choice, Value end
 	end
 	return Best
 end
@@ -908,7 +910,7 @@ end
 function Suite.QuestAction(Self, Action, Id, Depth)
 	if Self.QuestPending or os.clock() < Self.NextQuest then return end
 	if (Self.QuestBackoff[Id] or 0) > os.clock() then return end
-	local Pending = {Id = Id, Action = Action, At = os.clock(), Window = Self:QuestEpoch(Id)}
+	local Pending = {Id = Id, Action = Action, Window = Self:QuestEpoch(Id)}
 	Self.QuestPending, Self.NextQuest = Pending, os.clock() + 0.75
 	Self.QuestRequest:Request({Action = Action, Id = Id}):andThen(function(Reply)
 		if Self.Dead or Self.QuestPending ~= Pending then return end
@@ -959,7 +961,7 @@ function Suite.QuestStep(Self)
 	local Selected = SelectedId and Quests.Definitions[SelectedId]
 	if not Boss and Self.Settings.Quest ~= "Automatic" and not Selected then Self:Hold(); Self.FarmStatus = "Selected quest is unavailable"; return end
 	local Groups, Seen = {}, {}
-	if Boss then Groups[Boss.Mob] = {Mob = Boss.Mob, Active = {}, Offers = {}, Rank = 0, Level = Boss.Profile.level or 0, Main = {Definition = {Tier = "Boss"}}} end
+	if Boss then Groups[Boss.Mob] = {Mob = Boss.Mob, Active = {}, Offers = {}, Rank = 0, Level = 0, Main = {Definition = {Tier = "Boss"}}} end
 	local Ranks = {F = 1, C = 2, B = 3, A = 4, S = 5}
 	local function Add(Id, Definition, IsActive, BoardId, Point)
 		if not Definition or Definition.Enabled == false or (not Boss and Definition.Miniboss) or Definition.Objective.Kind ~= "Defeat" or not Quests.OnThisFloor(Id) then return end
@@ -1065,11 +1067,13 @@ function Suite.QuestStep(Self)
 	local Target
 	if Boss then Target = Boss.Model else Target = Self:Closest(Root.Position, math.huge, Best.Mob, true, true) end
 	if Target then
-		Self.FarmTarget = Target
-		local Goal, Depth, TargetRoot, Face = Self:FarmPosition(Target)
-		Self:Move(Goal, Face, Target, Depth)
-		Self.FarmStatus = Best.Mob .. " · " .. #Best.Active .. " quest(s) · " .. Best.Main.Definition.Tier .. " rank" .. string.format(" · %.1f below hitbox", Depth)
-		return
+		local Goal, Depth, _, Face = Self:FarmPosition(Target)
+		if Goal then
+			Self.FarmTarget = Target
+			Self:Move(Goal, Face, Target, Depth)
+			Self.FarmStatus = Best.Mob .. " · " .. #Best.Active .. " quest(s) · " .. Best.Main.Definition.Tier .. " rank" .. string.format(" · %.1f below hitbox", Depth)
+			return
+		end
 	end
 	if Boss then Self:Scout(Boss.Position); Self.FarmStatus = "Loading " .. Boss.Mob .. " boss spawn"; return end
 	local Areas = ReplicatedStorage:FindFirstChild("QuestAreas")
@@ -1267,6 +1271,10 @@ Main:Label("Boss farm takes priority, checks both board sections and replaces un
 Suite.Labels.Combat = Main:Label(Suite.CombatStatus, {height = 45, textSize = 11})
 Suite.Labels.Speed = Main:Label("Attack rate: waiting for attacks", {height = 65, textSize = 11})
 Suite.Labels.Farm = Main:Label(Suite.FarmStatus, {height = 100, textSize = 11})
+Tests:Section("Travel")
+Suite.Flags.CFrameTeleport = false
+Suite.Controls.CFrameTeleport = Tests:Toggle("CFrame teleport", {location = Suite.Flags, flag = "CFrameTeleport", default = false}, function() if Suite.Travel then Suite.Travel.ProbeAt = nil end end)
+Tests:Label("Both farms and chest collection teleport when enabled. Float and noclip stay active. Unloaded destinations are approached at the current depth until their ground loads.", {height = 75, textSize = 11})
 Tests:Section("Ranged attack speed")
 Suite.Flags.RangedSpeedTest = false
 Suite.Controls.RangedSpeedTest = Tests:Toggle("Test faster ranged attacks", {location = Suite.Flags, flag = "RangedSpeedTest", default = false}, function() Suite.NextAttack = 0 end)
