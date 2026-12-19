@@ -1,0 +1,833 @@
+local Environment = getgenv and getgenv() or _G
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local GuiService = game:GetService("GuiService")
+local HttpService = game:GetService("HttpService")
+while not game:IsLoaded() or not Players.LocalPlayer or not Players.LocalPlayer:FindFirstChild("PlayerGui") do task.wait() end
+local Player = Players.LocalPlayer
+if Environment.AscendiaSuite then Environment.AscendiaSuite:Destroy() end
+local Suite = {
+	Version = "1.0.0", Flags = {}, Settings = {Quest = "Automatic", TravelSpeed = 20, SpeedMultiplier = 1.5, MeleeRange = 25, MaxTargets = 8, Fov = 180, HeadChance = 40, AimPlayers = false},
+	Native = {}, Hooks = {}, Connections = {}, Attributes = {}, Mobs = {}, Controls = {}, Labels = {}, Visited = {}, QuestChoices = {}, Failures = {},
+	Counts = {UseSent = 0, Allowed = 0, Rejected = 0, FireSent = 0, HitSent = 0, HitReplies = 0, ExplicitHitAccepts = 0, HpDecreases = 0, Redirected = 0, Queries = 0},
+	Status = "Loading native systems", CombatStatus = "Combat off", FarmStatus = "Quest farm off", LastReply = "None", NextAttack = 0, NextQuest = 0, NextEquip = 0,
+	SettingsFile = "ascendia-settings-" .. game.PlaceId .. "-" .. Player.UserId .. ".json"
+}
+Environment.AscendiaSuite = Suite
+local Bounds = {TravelSpeed = {5, 50}, SpeedMultiplier = {1, 3}, MeleeRange = {5, 60}, MaxTargets = {1, 32}, Fov = {30, 500}, HeadChance = {0, 100}}
+if type(readfile) == "function" then
+	local Success, Text = pcall(readfile, Suite.SettingsFile)
+	if Success then
+		local Parsed, Saved = pcall(HttpService.JSONDecode, HttpService, Text)
+		if Parsed and type(Saved) == "table" then
+			for Key, Default in Suite.Settings do
+				local Value = Saved[Key]
+				if type(Value) == type(Default) and (type(Value) ~= "number" or Value == Value and math.abs(Value) < math.huge) then Suite.Settings[Key] = Value end
+			end
+		end
+	end
+end
+for Key, Limit in Bounds do Suite.Settings[Key] = math.clamp(Suite.Settings[Key], Limit[1], Limit[2]) end
+
+function Suite.Save(Self)
+	Self.SaveAt = nil
+	if type(writefile) ~= "function" then return end
+	local Success, Failure = pcall(writefile, Self.SettingsFile, HttpService:JSONEncode(Self.Settings))
+	if not Success then Self.Failures.Save = tostring(Failure) end
+end
+
+function Suite.Character(Self)
+	local Character = Player.Character
+	local Root = Character and Character:FindFirstChild("HumanoidRootPart")
+	local Humanoid = Character and Character:FindFirstChildOfClass("Humanoid")
+	if Root and Humanoid and Humanoid.Health > 0 then return Character, Root, Humanoid end
+end
+
+function Suite.CanAct(Self)
+	local Character = Self:Character()
+	if not Self.Ready or not Character or Self.Dead then return false end
+	if Player:GetAttribute("InCreator") or Player:GetAttribute("InSlotMenu") or Player:GetAttribute("ChoosingSlot") or GuiService.MenuIsOpen or Self.Native.Menu.IsOpen then return false end
+	if Character:GetAttribute("Mounted") or Character:GetAttribute("MountBusy") or Character:GetAttribute("WingFlying") then return false end
+	return not Self.Native.State.Has(Character, "Stunned") and not Self.Native.State.Has(Character, "DodgeCooldown")
+end
+
+function Suite.OwnAttribute(Self, Object, Key, Value)
+	local Saved = Self.Attributes[Object]
+	if not Saved then Saved = {}; Self.Attributes[Object] = Saved end
+	local Entry = Saved[Key]
+	local Current = Object:GetAttribute(Key)
+	if not Entry then
+		Entry = {Previous = Current}
+		Saved[Key] = Entry
+	elseif Current ~= Entry.Written then
+		Entry.Previous = Current
+	end
+	Entry.Written = Value
+	if Current ~= Value then Object:SetAttribute(Key, Value) end
+end
+
+function Suite.RestoreAttribute(Self, Object, Key)
+	local Saved = Self.Attributes[Object]
+	local Entry = Saved and Saved[Key]
+	if not Entry then return end
+	if Object:GetAttribute(Key) == Entry.Written then Object:SetAttribute(Key, Entry.Previous) end
+	Saved[Key] = nil
+	if not next(Saved) then Self.Attributes[Object] = nil end
+end
+
+function Suite.UpdateOwnership(Self)
+	local Character = Player.Character
+	local Automatic = Self.Flags.Aura or Self.Flags.Quest or Self.Flags.Ranged
+	for _, Key in {"AutoM1", "AutoSkills"} do
+		if Automatic then Self:OwnAttribute(Player, Key, false) else Self:RestoreAttribute(Player, Key) end
+	end
+	if Automatic and Self.Flags.Faster and Self.Profile then
+		Self:OwnAttribute(Player, "DebugNoCooldowns", true)
+		Self:OwnAttribute(Player, "DebugAttackSpeed", math.max(0.05, Self.Profile.AttackSpeed / Self.Settings.SpeedMultiplier))
+	else
+		Self:RestoreAttribute(Player, "DebugNoCooldowns")
+		Self:RestoreAttribute(Player, "DebugAttackSpeed")
+	end
+	for Object, Saved in table.clone(Self.Attributes) do
+		if Object ~= Player and (Object ~= Character or not Self.Flags.Stamina) then
+			for Key in table.clone(Saved) do Self:RestoreAttribute(Object, Key) end
+		end
+	end
+	if Self.Flags.Stamina and Character then
+		Self:OwnAttribute(Player, "FreeSprint", true)
+		local Maximum = Character:GetAttribute("MaxStamina")
+		if type(Maximum) == "number" and Maximum > 0 then Self:OwnAttribute(Character, "Stamina", Maximum) end
+	else
+		Self:RestoreAttribute(Player, "FreeSprint")
+	end
+end
+
+function Suite.Destroy(Self)
+	if Self.Dead then return end
+	Self.Dead = true
+	Self:Save()
+	Self:StopTravel()
+	for _, Connection in Self.Connections do Connection:Disconnect() end
+	for _, Hook in Self.Hooks do if Hook.Object[Hook.Key] == Hook.Wrapper then Hook.Object[Hook.Key] = Hook.Previous end end
+	for Object, Saved in table.clone(Self.Attributes) do for Key in table.clone(Saved) do Self:RestoreAttribute(Object, Key) end end
+	if setthreadidentity then setthreadidentity(8) end
+	if Self.Overlay then Self.Overlay:Destroy() end
+	if Self.Library then Self.Library:Destroy() end
+	if Environment.AscendiaSuite == Self then Environment.AscendiaSuite = nil end
+end
+
+Suite.BoardSeeds = {
+	["Plateau"] = Vector3.new(2409.45508, 63.4491806, -75.5949097),
+	["Beach"] = Vector3.new(804.404846, 7.32830858, 62.4880447),
+	["Town"] = Vector3.new(1602.27393, 8.75, -728.917175)
+}
+
+function Suite.Track(Self, Object)
+	if Object:IsA("Model") and not Self.Mobs[Object] then Self.Mobs[Object] = {} end
+end
+
+function Suite.Hostile(Self, Model, AllowPlayers)
+	if not Model or not Model.Parent or not Model:IsA("Model") or Model == Player.Character then return end
+	local Other = Players:GetPlayerFromCharacter(Model)
+	if Other then
+		if not AllowPlayers or not Other.Neutral and not Player.Neutral and Other.Team ~= nil and Other.Team == Player.Team then return end
+	else
+		if not Self.Alive or not Model:IsDescendantOf(Self.Alive) then return end
+		if Model:GetAttribute("Summoned") or Model:GetAttribute("Summon") or Model:GetAttribute("Owner") ~= nil or Model:GetAttribute("OwnerUserId") ~= nil then return end
+		local Mobs = Self.Alive:FindFirstChild("Mobs")
+		if not Model:GetAttribute("MobType") and not (Mobs and Model:IsDescendantOf(Mobs)) or Model:GetAttribute("Friendly") or Model:GetAttribute("NonCombat") then return end
+	end
+	local Humanoid = Model:FindFirstChildOfClass("Humanoid")
+	local Root = Model:FindFirstChild("HumanoidRootPart")
+	if not Humanoid or Humanoid.Health <= 0 or not Root or not Root:IsA("BasePart") or (Model:GetAttribute("IFramesUntil") or 0) > workspace:GetServerTimeNow() then return end
+	return Root, Humanoid
+end
+
+function Suite.Contact(Self, Model, Origin)
+	local Root = Model:FindFirstChild("HumanoidRootPart")
+	local Box = Model:FindFirstChild("Hurtbox")
+	if Box and Box:IsA("BasePart") then
+		local Local = Box.CFrame:PointToObjectSpace(Origin)
+		local Half = Box.Size / 2
+		return Box.CFrame:PointToWorldSpace(Vector3.new(math.clamp(Local.X, -Half.X, Half.X), math.clamp(Local.Y, -Half.Y, Half.Y), math.clamp(Local.Z, -Half.Z, Half.Z)))
+	end
+	return Root and Root.Position
+end
+
+function Suite.Visible(Self, Origin, Part)
+	if not Part or not Part.Parent then return false end
+	local Ignore = {Player.Character}
+	for _, Name in {"ClientVFX", "Mounts"} do local Object = workspace:FindFirstChild(Name); if Object then table.insert(Ignore, Object) end end
+	local Params = RaycastParams.new()
+	Params.FilterType = Enum.RaycastFilterType.Exclude
+	Params.FilterDescendantsInstances = Ignore
+	local Model = Part:FindFirstAncestorOfClass("Model")
+	for _ = 1, 8 do
+		local Hit = workspace:Raycast(Origin, Part.Position - Origin, Params)
+		if not Hit or Model and Hit.Instance:IsDescendantOf(Model) then return true end
+		if Hit.Instance.Transparency < 0.9 then return false end
+		table.insert(Ignore, Hit.Instance)
+		Params.FilterDescendantsInstances = Ignore
+	end
+	return false
+end
+
+function Suite.Closest(Self, Origin, Range, Mob, IgnoreVisibility)
+	local Target, Distance = nil, Range
+	for Model in Self.Mobs do
+		local Root = Self:Hostile(Model)
+		if Root and (not Mob or (Model:GetAttribute("MobType") or Model.Name) == Mob) then
+			local Point = Self:Contact(Model, Origin)
+			local Cost = (Point - Origin).Magnitude
+			if Cost <= Distance and (IgnoreVisibility or not Self.Profile or not Self.Profile.Projectile or Self:Visible(Origin, Root)) then Target, Distance = Model, Cost end
+		end
+	end
+	return Target, Distance
+end
+
+function Suite.StopTravel(Self)
+	local Travel = Self.Travel
+	Self.Travel = nil
+	if not Travel then return end
+	for _, Object in {Travel.Velocity, Travel.Attachment} do Object:Destroy() end
+	for Part, Value in Travel.Collisions do if Part.Parent then Part.CanCollide = Value end end
+	if Travel.Humanoid.Parent then Travel.Humanoid.AutoRotate = Travel.AutoRotate end
+	if Travel.Root.Parent then Travel.Root.AssemblyLinearVelocity, Travel.Root.AssemblyAngularVelocity = Vector3.zero, Vector3.zero end
+end
+
+function Suite.Move(Self, Point, Face)
+	local Character, Root, Humanoid = Self:Character()
+	if not Character then return end
+	if Self.Travel and Self.Travel.Character ~= Character then Self:StopTravel() end
+	if not Self.Travel then
+		local Attachment = Instance.new("Attachment")
+		Attachment.Name = "AscendiaFarmAttachment"
+		Attachment.Parent = Root
+		local Velocity = Instance.new("LinearVelocity")
+		Velocity.Name = "AscendiaFarmFloat"
+		Velocity.Attachment0 = Attachment
+		Velocity.RelativeTo = Enum.ActuatorRelativeTo.World
+		Velocity.VelocityConstraintMode = Enum.VelocityConstraintMode.Vector
+		Velocity.VectorVelocity = Vector3.zero
+		Velocity.ForceLimitsEnabled = false
+		Velocity.Parent = Root
+		Self.Travel = {Character = Character, Root = Root, Humanoid = Humanoid, AutoRotate = Humanoid.AutoRotate, Attachment = Attachment, Velocity = Velocity, Collisions = {}}
+	end
+	Self.Travel.Point, Self.Travel.Face = Point, Face
+end
+
+function Suite.StepTravel(Self, Delta)
+	local Travel = Self.Travel
+	if not Travel then return end
+	if not Self.Flags.Quest or not Self:CanAct() or Player.Character ~= Travel.Character or not Travel.Root.Parent then Self:StopTravel(); return end
+	for _, Part in Travel.Character:GetDescendants() do
+		if Part:IsA("BasePart") then
+			if Travel.Collisions[Part] == nil then Travel.Collisions[Part] = Part.CanCollide end
+			Part.CanCollide = false
+		end
+	end
+	Travel.Humanoid.AutoRotate = false
+	Travel.Root.AssemblyLinearVelocity, Travel.Root.AssemblyAngularVelocity = Vector3.zero, Vector3.zero
+	local Offset = Travel.Point - Travel.Root.Position
+	local Distance = Offset.Magnitude
+	local Position = Travel.Root.Position
+	if Distance > 0.05 then Position += Offset.Unit * math.min(Distance, Self.Settings.TravelSpeed * math.min(Delta, 0.1)) end
+	local Face = Travel.Face or Travel.Point
+	Face = Vector3.new(Face.X, Position.Y, Face.Z)
+	Travel.Root.CFrame = (Face - Position).Magnitude > 0.1 and CFrame.lookAt(Position, Face) or CFrame.new(Position) * Travel.Root.CFrame.Rotation
+end
+
+function Suite.GroundPoint(Self, Point)
+	local Character, Root, Humanoid = Self:Character()
+	if not Character then return Point end
+	local Params = RaycastParams.new()
+	Params.FilterType = Enum.RaycastFilterType.Exclude
+	local Ignore = {Character}
+	if Self.Alive then table.insert(Ignore, Self.Alive) end
+	local Vfx = workspace:FindFirstChild("ClientVFX")
+	if Vfx then table.insert(Ignore, Vfx) end
+	Params.FilterDescendantsInstances = Ignore
+	Params.RespectCanCollide = true
+	local Hit = workspace:Raycast(Point + Vector3.new(0, 15, 0), Vector3.new(0, -60, 0), Params)
+	return Hit and Hit.Position + Vector3.new(0, Humanoid.HipHeight + Root.Size.Y / 2 + 0.2, 0) or Point
+end
+
+function Suite.Predict(Self, Origin, Position, Velocity, Speed, Gravity, Range)
+	if Speed <= 0 or (Position - Origin).Magnitude > Range then return end
+	local Acceleration = Vector3.new(0, math.max(0, Gravity), 0)
+	local Maximum = math.min(Range / Speed * 1.8 + 0.2, 8)
+	local LastTime, LastError = 0, (Position - Origin).Magnitude ^ 2
+	for Index = 1, 80 do
+		local Time = Maximum * Index / 80
+		local Offset = Position - Origin + Velocity * Time + Acceleration * (0.5 * Time * Time)
+		local Error = Offset:Dot(Offset) - Speed * Speed * Time * Time
+		if Error <= 0 and LastError > 0 then
+			local Low, High = LastTime, Time
+			for _ = 1, 16 do
+				local Middle = (Low + High) / 2
+				local Trial = Position - Origin + Velocity * Middle + Acceleration * (0.5 * Middle * Middle)
+				if Trial:Dot(Trial) > Speed * Speed * Middle * Middle then Low = Middle else High = Middle end
+			end
+			local Flight = (Low + High) / 2
+			local Launch = Position - Origin + Velocity * Flight + Acceleration * (0.5 * Flight * Flight)
+			local Travel = 0
+			for Step = 1, 12 do Travel += (Launch / Flight - Acceleration * (Flight * (Step - 0.5) / 12)).Magnitude * Flight / 12 end
+			if Travel > Range then return end
+			return Launch.Unit, Flight
+		end
+		LastTime, LastError = Time, Error
+	end
+end
+
+function Suite.AimPart(Self, Model, Origin, UseFov)
+	local Root = Self:Hostile(Model, Self.Settings.AimPlayers)
+	if not Root then return end
+	local Head = Model:FindFirstChild("Head", true)
+	local Parts = {}
+	for _, Name in {"UpperTorso", "Torso", "LowerTorso", "LeftUpperArm", "RightUpperArm", "LeftUpperLeg", "RightUpperLeg", "HumanoidRootPart"} do
+		local Part = Model:FindFirstChild(Name, true)
+		if Part and Part:IsA("BasePart") then table.insert(Parts, Part) end
+	end
+	local Camera = workspace.CurrentCamera
+	local Mouse = UserInputService:GetMouseLocation()
+	local function Eligible(Part)
+		if not Part or not Part:IsA("BasePart") or not Self:Visible(Origin, Part) then return false end
+		if not UseFov then return true end
+		local Screen, Visible = Camera:WorldToViewportPoint(Part.Position)
+		return Visible and (Vector2.new(Screen.X, Screen.Y) - Mouse).Magnitude <= Self.Settings.Fov
+	end
+	if Eligible(Head) and math.random(1, 100) <= Self.Settings.HeadChance then return Head end
+	local VisibleParts = {}
+	for _, Part in Parts do if Eligible(Part) then table.insert(VisibleParts, Part) end end
+	if #VisibleParts > 0 then return VisibleParts[math.random(1, #VisibleParts)] end
+	if Eligible(Head) then return Head end
+end
+
+function Suite.AimSelection(Self, Origin, Range)
+	local Best, Cost
+	local Models = {}
+	for Model in Self.Mobs do table.insert(Models, Model) end
+	if Self.Settings.AimPlayers then for _, Other in Players:GetPlayers() do if Other ~= Player and Other.Character then table.insert(Models, Other.Character) end end end
+	local Mouse = UserInputService:GetMouseLocation()
+	for _, Model in Models do
+		local Root = Self:Hostile(Model, Self.Settings.AimPlayers)
+		if Root and (Root.Position - Origin).Magnitude <= Range then
+			local Part = Self:AimPart(Model, Origin, true)
+			if Part then
+				local Screen = workspace.CurrentCamera:WorldToViewportPoint(Part.Position)
+				local Distance = (Vector2.new(Screen.X, Screen.Y) - Mouse).Magnitude
+				if not Cost or Distance < Cost then Best, Cost = Part, Distance end
+			end
+		end
+	end
+	return Best
+end
+
+function Suite.Weapon(Self)
+	local Data = Player:FindFirstChild("Data")
+	local Equipment = Data and Data:FindFirstChild("Equipment")
+	local Equipped = Equipment and Equipment:FindFirstChild("Weapon")
+	local Name = Equipped and Equipped.Value
+	if Name ~= Self.WeaponName then
+		Self.WeaponName = Name
+		Self.Profile = Name and Self.Native.Weapons.GetByName(Name) or nil
+		Self.Target, Self.ShotPart, Self.ProjectileSpeed = nil, nil, nil
+		Self.NextAttack = 0
+	end
+	return Self.Profile
+end
+
+function Suite.Reach(Self)
+	local Profile = Self.Profile
+	if not Profile then return 0 end
+	if Profile.Projectile then
+		local Range = math.max(1, Profile.Projectile.Range or 120)
+		return Self.Flags.Ranged and Range or math.min(Range * 0.7, 110)
+	end
+	if Self.Flags.Extended then return Self.Settings.MeleeRange end
+	local Reach = 0
+	for _, Box in Profile.Hitboxes or {} do
+		if typeof(Box.Size) == "Vector3" then
+			local Offset = Box.Offset
+			local Position = typeof(Offset) == "CFrame" and Offset.Position or typeof(Offset) == "Vector3" and Offset or Vector3.new(0, 0, -4)
+			Reach = math.max(Reach, -Position.Z + Box.Size.Z / 2)
+		end
+	end
+	local Character = Player.Character
+	local Scale = Character and Character:GetAttribute("BodyScale") or 1
+	return (Reach > 0 and Reach or 6) * math.max(1, type(Scale) == "number" and Scale or 1)
+end
+
+function Suite.Attack(Self)
+	local Character, Root, Humanoid = Self:Character()
+	if not Self:CanAct() then Self.Target = nil; Self.CombatStatus = "Paused: character or menu state"; return end
+	local Profile = Self:Weapon()
+	if not Profile then Self.Target = nil; Self.CombatStatus = "Equip a weapon"; return end
+	local Automatic = Self.Flags.Aura or Self.Flags.Ranged or Self.Flags.Quest
+	if not Automatic then Self.Target = nil; Self.CombatStatus = "Combat off"; return end
+	if not Profile.Projectile and not Self.Flags.Aura and not Self.Flags.Quest then Self.Target = nil; Self.CombatStatus = "Ranged test needs a ranged weapon"; return end
+	if Self.Flags.Quest and not Self.FarmMob and not Self.Flags.Aura and not Self.Flags.Ranged then Self.Target = nil; Self.CombatStatus = "Waiting for a quest target"; return end
+	local Target = Self.FarmTarget and Self:Hostile(Self.FarmTarget) and Self.FarmTarget or nil
+	if Self.Flags.Quest and Self.FarmMob then
+		Target = Target or Self:Closest(Root.Position, Self:Reach(), Self.FarmMob)
+	else
+		Target = Target or Self:Closest(Root.Position, Self:Reach())
+	end
+	if Target then
+		local Point = Self:Contact(Target, Root.Position)
+		if (Point - Root.Position).Magnitude > Self:Reach() + 0.1 then Target = nil end
+	end
+	Self.Target = Target
+	if not Target then Self.CombatStatus = "No eligible enemy in equipped weapon range"; return end
+	local TargetRoot, TargetHumanoid = Self:Hostile(Target)
+	if Profile.Projectile then
+		local Origin = Root.Position + Vector3.new(0, 1.2, 0)
+		Self.ShotPart = Self:AimPart(Target, Origin, false)
+		if not Self.ShotPart then Self.CombatStatus = "Target is obstructed"; return end
+	else
+		Self.ShotPart = nil
+	end
+	if not Self.Native.State.Has(Character, "WeaponEquipped") then
+		if os.clock() >= Self.NextEquip then Self.NextEquip = os.clock() + 1.5; Self.Native.Weapon.Equip(Self.Native.Stand.IsOut()) end
+		Self.CombatStatus = "Drawing " .. Self.WeaponName
+		return
+	end
+	if not Self.Travel and Humanoid.MoveDirection.Magnitude < 0.1 then
+		local Face = Vector3.new(TargetRoot.Position.X, Root.Position.Y, TargetRoot.Position.Z)
+		if (Face - Root.Position).Magnitude > 0.1 then Root.CFrame = CFrame.lookAt(Root.Position, Face) end
+	end
+	local Record = Self.Mobs[Target]
+	if Record then
+		if Record.Health and TargetHumanoid.Health < Record.Health then Self.Counts.HpDecreases += 1 end
+		Record.Health = TargetHumanoid.Health
+	end
+	Self.CombatStatus = Self.WeaponName .. " → " .. (Target:GetAttribute("MobType") or Target.Name) .. " · " .. math.floor(TargetHumanoid.Health) .. " HP"
+	if os.clock() < Self.NextAttack then return end
+	local Delay = Self.Flags.Faster and math.max(0.05, Profile.AttackSpeed / Self.Settings.SpeedMultiplier) or 0.08
+	Self.NextAttack = os.clock() + Delay
+	Self.AttackCalling = true
+	local Success, Failure = pcall(Self.Native.Weapon.Use)
+	Self.AttackCalling = false
+	if not Success then Self.Failures.Attack = tostring(Failure) end
+end
+
+function Suite.Initialize(Self)
+	if setthreadidentity then setthreadidentity(2) end
+	local Modules = ReplicatedStorage:WaitForChild("Modules", 30)
+	assert(Modules, "Modules have not loaded")
+	local Controllers = Modules:WaitForChild("Controllers", 30)
+	local Data = Modules:WaitForChild("Data", 30)
+	local Packages = Modules:WaitForChild("Packages", 30)
+	assert(Controllers and Data and Packages, "Native module folders have not loaded")
+	for Key, Module in {
+		Weapon = Controllers:WaitForChild("WeaponController", 20), Hitbox = Controllers:WaitForChild("HitboxController", 20), Menu = Controllers:WaitForChild("Menu", 20), Stand = Controllers:WaitForChild("Stand", 20),
+		Weapons = Data:WaitForChild("Weapons", 20), Quests = Data:WaitForChild("Quests", 20), State = Packages:WaitForChild("StateService", 20), Net = Packages:WaitForChild("NetRay", 20)
+	} do
+		assert(Module, Key .. " module unavailable")
+		Self.Native[Key] = require(Module)
+		if Self.Dead then return end
+	end
+	local RequestModule = Packages.NetRay:WaitForChild("Client", 20):WaitForChild("RequestClient", 20)
+	Self.Native.RequestClass = require(RequestModule)
+	if Self.Dead then return end
+	local Quests = Self.Native.Quests
+	for Id, Definition in Quests.Definitions do
+		if Definition.Enabled ~= false and not Definition.Miniboss and Definition.Objective.Kind == "Defeat" and Quests.OnThisFloor(Id) then
+			Self.QuestChoices[Definition.Name] = Id
+		end
+	end
+	Self.Catalog = {"Automatic"}
+	for Name in Self.QuestChoices do table.insert(Self.Catalog, Name) end
+	table.sort(Self.Catalog, function(Left, Right)
+		if Left == Right then return false end
+		if Left == "Automatic" then return true end
+		if Right == "Automatic" then return false end
+		local A, B = Quests.Definitions[Self.QuestChoices[Left]], Quests.Definitions[Self.QuestChoices[Right]]
+		return A.LevelRequirement == B.LevelRequirement and Left < Right or A.LevelRequirement < B.LevelRequirement
+	end)
+	if Self.Settings.Quest ~= "Automatic" and not Self.QuestChoices[Self.Settings.Quest] then Self.Settings.Quest = "Automatic" end
+	Self.QuestRequest = Self.Native.Net:RegisterRequestEvent("Quests", {timeout = 8})
+	if Self.Dead then return end
+	assert(Self.QuestRequest, "Quests request interface unavailable")
+	Self:InstallHooks()
+	Self.Ready = true
+	Self.Status = "Native controllers ready · experiments need live confirmation"
+end
+
+function Suite.InstallHooks(Self)
+	local Weapon, Hitbox, RequestClass = Self.Native.Weapon, Self.Native.Hitbox, Self.Native.RequestClass
+	local OriginalAim = Weapon.GetAim
+	local AimWrapper = function(Character, Range, ...)
+		local Origin, Direction = OriginalAim(Character, Range, ...)
+		if Self.Dead or Character ~= Player.Character or not Self:CanAct() or not Self.Profile or not Self.Profile.Projectile then return Origin, Direction end
+		local Part
+		if (Self.Flags.Aura or Self.Flags.Ranged or Self.Flags.Quest) and Self.Target and Self:Hostile(Self.Target) then
+			Part = Self.ShotPart
+			if not Part or not Part.Parent or not Part:IsDescendantOf(Self.Target) or not Self:Visible(Origin, Part) then Part = Self:AimPart(Self.Target, Origin, false) end
+		elseif Self.Flags.Silent then
+			Part = Self:AimSelection(Origin, Range)
+		end
+		if not Part or not Part.Parent then return Origin, Direction end
+		local Profile = Self.Profile.Projectile
+		local Speed = Self.ProjectileSpeed or (Profile.Speed or 120) * (1 + (Player:GetAttribute("ProjectileSpeedBonus") or 0))
+		local Model = Part:FindFirstAncestorOfClass("Model")
+		local TargetRoot = Model and Model:FindFirstChild("HumanoidRootPart")
+		local Velocity = TargetRoot and TargetRoot.AssemblyLinearVelocity or Part.AssemblyLinearVelocity
+		local Aim, Flight = Self:Predict(Origin, Part.Position, Velocity, Speed, Profile.Gravity or 0, math.min(Range, Profile.Range or Range))
+		if not Aim then return Origin, Direction end
+		Self.Counts.Redirected += 1
+		Self.LastAim = {Part = Part.Name, Target = Model and Model.Name, Flight = Flight, Speed = Speed, Gravity = Profile.Gravity or 0}
+		return Origin, Aim
+	end
+	Weapon.GetAim = AimWrapper
+	table.insert(Self.Hooks, {Object = Weapon, Key = "GetAim", Previous = OriginalAim, Wrapper = AimWrapper})
+	local OriginalQuery = Hitbox.Spawn
+	local QueryWrapper = function(Character, Config, ...)
+		if Self.Dead or Character ~= Player.Character or not Self:CanAct() or not Self.Profile or Self.Profile.Projectile or not Self.NativeUntil or os.clock() > Self.NativeUntil or not (Self.Flags.Aura or Self.Flags.Quest) or type(Config) ~= "table" or Config.debugDuration ~= 0.3 then return OriginalQuery(Character, Config, ...) end
+		Self.Counts.Queries += 1
+		local Query = Config
+		if Self.Flags.Extended then
+			Query = table.clone(Config)
+			Query.size = Vector3.new(Self.Settings.MeleeRange * 2, Self.Settings.MeleeRange * 2, Self.Settings.MeleeRange * 2)
+			Query.offset = CFrame.new()
+		end
+		local Targets = OriginalQuery(Character, Query, ...)
+		local Root = Character:FindFirstChild("HumanoidRootPart")
+		local Eligible = {}
+		for _, Model in Targets do
+			if Self:Hostile(Model) and (not Self.Flags.Extended or (Self:Contact(Model, Root.Position) - Root.Position).Magnitude <= Self.Settings.MeleeRange) then table.insert(Eligible, Model) end
+		end
+		table.sort(Eligible, function(Left, Right)
+			if Left == Right then return false end
+			if Left == Self.Target then return true end
+			if Right == Self.Target then return false end
+			return (Self:Contact(Left, Root.Position) - Root.Position).Magnitude < (Self:Contact(Right, Root.Position) - Root.Position).Magnitude
+		end)
+		local Maximum = Self.Flags.Multi and Self.Settings.MaxTargets or 1
+		for Index = #Eligible, Maximum + 1, -1 do Eligible[Index] = nil end
+		return Eligible
+	end
+	Hitbox.Spawn = QueryWrapper
+	table.insert(Self.Hooks, {Object = Hitbox, Key = "Spawn", Previous = OriginalQuery, Wrapper = QueryWrapper})
+	local OriginalRequest = RequestClass.Request
+	local RequestWrapper = function(Object, Data, ...)
+		if Self.Dead or Object.Name ~= "WeaponRequest" or type(Data) ~= "table" then return OriginalRequest(Object, Data, ...) end
+		local Action = Data.Request
+		if Action == "Use" then
+			Self.Counts.UseSent += 1
+			if Self.AttackCalling then Self.NativeUntil = os.clock() + 3 end
+		elseif Action == "Fire" then
+			Self.Counts.FireSent += 1
+		elseif Action == "HitConfirm" then
+			Self.Counts.HitSent += 1
+		end
+		local Promise = OriginalRequest(Object, Data, ...)
+		Promise:andThen(function(Reply)
+			if Self.Dead then return end
+			if type(Reply) == "table" then
+				local Summary = {Action = Action}
+				for _, Key in {"allowed", "ok", "pending", "reason", "message", "attackSpeed", "swingSpeed", "combo"} do
+					local Value = Reply[Key]
+					if type(Value) == "string" or type(Value) == "boolean" or type(Value) == "number" then Summary[Key] = Value end
+				end
+				Self.LastReply = HttpService:JSONEncode(Summary)
+				if Action == "Use" then
+					if Reply.allowed == true then
+						Self.Counts.Allowed += 1
+						if Reply.weapon == Self.WeaponName and type(Reply.projectileSpeed) == "number" then Self.ProjectileSpeed = Reply.projectileSpeed end
+					else
+						Self.Counts.Rejected += 1
+					end
+				elseif Action == "HitConfirm" then
+					Self.Counts.HitReplies += 1
+					if Reply.ok == true or Reply.allowed == true then Self.Counts.ExplicitHitAccepts += 1 end
+				end
+			end
+		end, function(Failure)
+			if not Self.Dead then Self.Failures.WeaponRequest = tostring(Failure) end
+		end)
+		return Promise
+	end
+	RequestClass.Request = RequestWrapper
+	table.insert(Self.Hooks, {Object = RequestClass, Key = "Request", Previous = OriginalRequest, Wrapper = RequestWrapper})
+end
+
+function Suite.QuestStep(Self)
+	Self.FarmTarget, Self.FarmMob = nil, nil
+	if not Self.Flags.Quest or not Self:CanAct() then Self:StopTravel(); Self.FarmStatus = Self.Flags.Quest and "Quest farm paused: character or menu state" or "Quest farm off"; return end
+	local Character, Root = Self:Character()
+	if not Self.Profile then Self:StopTravel(); Self.FarmStatus = "Equip a weapon for quest farming"; return end
+	local Data = Player:FindFirstChild("Data")
+	local Progression = Data and Data:FindFirstChild("Progression")
+	local LevelValue = Progression and Progression:FindFirstChild("Level")
+	local Folder = Data and Data:FindFirstChild("Quests")
+	local Active = Folder and Folder:FindFirstChild("Active")
+	local Taken = Folder and Folder:FindFirstChild("Taken")
+	if not Active or not Taken or not LevelValue then Self:StopTravel(); Self.FarmStatus = "Waiting for replicated quest data"; return end
+	local Quests = Self.Native.Quests
+	local Selected = Self.Settings.Quest ~= "Automatic" and Self.QuestChoices[Self.Settings.Quest] or nil
+	local QuestId, Definition, BoardPoint
+	local ActiveCount = 0
+	for _, Entry in Active:GetChildren() do
+		local Quest = Quests.Definitions[Entry.Name]
+		if Entry:IsA("ValueBase") and Quest then
+			if not Quest.Outside then ActiveCount += 1 end
+			if Quest.Objective.Kind == "Defeat" and not Quest.Miniboss and Quests.OnThisFloor(Entry.Name) and type(Entry.Value) == "number" and Entry.Value < Quest.Objective.Count and (not Selected or Entry.Name == Selected) then
+				if not Definition or (Quest.LevelRequirement or 1) > (Definition.LevelRequirement or 1) then QuestId, Definition = Entry.Name, Quest end
+			end
+		end
+	end
+	if not QuestId then
+		local Window = Quests.Window(workspace:GetServerTimeNow())
+		local Boards = Quests.BoardModels()
+		local BestScore
+		for BoardId, Board in Quests.Boards do
+			if (Board.Floor or 1) == Quests.Floor then
+				local Model = Boards[BoardId]
+				local Point = Model and Model:GetPivot().Position or Self.BoardSeeds[BoardId]
+				if Point then
+					for _, Id in Quests.Offers(Window, BoardId) do
+						local Quest = Quests.Definitions[Id]
+						local Previous = Taken:FindFirstChild(Id)
+						local Current = Active:FindFirstChild(Id)
+						if Quest and Quest.Enabled ~= false and not Quest.Miniboss and Quest.Objective.Kind == "Defeat" and Quests.OnThisFloor(Id) and (Quest.LevelRequirement or 1) <= LevelValue.Value and (not Selected or Id == Selected) and not Current and (not Previous or Previous.Value ~= Window) and (not Self.QuestBackoff or Self.QuestBackoff.Id ~= Id or os.clock() >= Self.QuestBackoff.Until) then
+							local Score = (Quest.LevelRequirement or 1) * 1000 - (Point - Root.Position).Magnitude / 10 - Quest.Objective.Count
+							if not BestScore or Score > BestScore then QuestId, Definition, BoardPoint, BestScore = Id, Quest, Point, Score end
+						end
+					end
+				end
+			end
+		end
+		if not QuestId then Self:StopTravel(); Self.FarmStatus = "No eligible offered combat quest · refresh in " .. math.ceil(Quests.SecondsLeft(workspace:GetServerTimeNow())) .. "s"; return end
+		if ActiveCount >= Quests.MaxActive then Self:StopTravel(); Self.FarmStatus = "Quest slots full · finish or abandon a quest manually"; return end
+		local Goal = Self:GroundPoint(BoardPoint + Vector3.new(0, 0, 8))
+		Self:Move(Goal, BoardPoint)
+		Self.FarmStatus = "Going to quest board: " .. Definition.Name
+		local Nearest, Distance = Quests.NearestBoard(Root.Position)
+		local CloseBoard = Nearest and Boards[Nearest]
+		local OfferedHere = Nearest and table.find(Quests.Offers(Window, Nearest), QuestId)
+		if CloseBoard and OfferedHere and Distance <= Quests.BoardReach - 3 and not Self.QuestPending and os.clock() >= Self.NextQuest then
+			local Pending = {Id = QuestId, At = os.clock()}
+			Self.QuestPending = Pending
+			Self.NextQuest = os.clock() + 3
+			Self.FarmStatus = "Taking " .. Definition.Name
+			Self.QuestRequest:Request({Action = "Take", Id = QuestId}):andThen(function(Reply)
+				if Self.Dead or Self.QuestPending ~= Pending then return end
+				Self.QuestPending = nil
+				if not Reply or not Reply.ok then
+					Self.QuestBackoff = {Id = QuestId, Until = os.clock() + 15}
+					Self.Failures.Quest = Reply and Reply.message or "Quest was not accepted"
+				end
+			end, function(Failure)
+				if Self.QuestPending == Pending then Self.QuestPending = nil end
+				if not Self.Dead then Self.QuestBackoff = {Id = QuestId, Until = os.clock() + 15}; Self.Failures.Quest = tostring(Failure) end
+			end)
+		end
+		return
+	end
+	local Mob = Definition.Objective.Mob
+	Self.FarmMob = Mob
+	local Target = Self:Closest(Root.Position, math.huge, Mob, true)
+	if Target then
+		Self.FarmTarget = Target
+		local TargetRoot = Self:Hostile(Target)
+		local Away = Root.Position - TargetRoot.Position
+		Away = Vector3.new(Away.X, 0, Away.Z)
+		if Away.Magnitude < 0.1 then Away = Vector3.new(0, 0, 1) end
+		local Contact = Self:Contact(Target, TargetRoot.Position + Away.Unit * 100)
+		local Distance = Self.Profile.Projectile and math.min(35, Self:Reach() * 0.4) or math.clamp(Self:Reach() * 0.45, 2, 4)
+		local Goal = Self:GroundPoint(Contact + Away.Unit * Distance)
+		Self:Move(Goal, TargetRoot.Position)
+		local Entry = Active:FindFirstChild(QuestId)
+		Self.FarmStatus = Definition.Name .. " · " .. tostring(Entry and Entry.Value or 0) .. "/" .. Definition.Objective.Count
+		return
+	end
+	local Areas = ReplicatedStorage:FindFirstChild("QuestAreas")
+	Areas = Areas and Areas:FindFirstChild(Mob)
+	local Area, Cost
+	for _, Entry in Areas and Areas:GetChildren() or {} do
+		if Entry:IsA("Vector3Value") and (not Self.Visited[Entry] or os.clock() - Self.Visited[Entry] > 20) then
+			local Distance = (Entry.Value - Root.Position).Magnitude
+			if not Cost or Distance < Cost then Area, Cost = Entry, Distance end
+		end
+	end
+	if Area then
+		local Point = Self:GroundPoint(Area.Value)
+		Self:Move(Point)
+		if (Point - Root.Position).Magnitude < 8 then Self.Visited[Area] = os.clock() end
+		Self.FarmStatus = "Searching " .. Mob .. " spawn area"
+	else
+		Self:StopTravel()
+		Self.FarmStatus = "Waiting for " .. Mob .. " respawns or replicated spawn areas"
+	end
+end
+
+if setthreadidentity then setthreadidentity(8) end
+local Parts = {}
+for Index = 1, 4 do
+	Parts[Index] = game:HttpGet("https://raw.githubusercontent.com/theneutral0ne/wally-modified/305b055f1e18f140d82a8debe509c99d31423805/wally-modified-parts/part" .. Index .. ".lua")
+	if Suite.Dead or Environment.AscendiaSuite ~= Suite then return end
+end
+local Source = table.concat(Parts, "\n")
+Source = Source:gsub("(\n%s*)(UserInputService%.[%w]+:Connect%b())", "%1table.insert(Library.InternalConnections, %2)")
+Source = Source:gsub("Library%.GlobalToggleConnection = UserInputService%.InputBegan:Connect%(function%(Key, Gpe%)", "Library.NativeToggleInput = function(Key, Gpe)", 1)
+Source = Source:gsub("end%);%s*table%.insert%(Library%.InternalConnections, Library%.GlobalToggleConnection%);", "end;\nLibrary.GlobalToggleConnection = UserInputService.InputBegan:Connect(Library.NativeToggleInput);\ntable.insert(Library.InternalConnections, Library.GlobalToggleConnection);", 1)
+Source = Source:gsub("if Key.KeyCode == Enum.KeyCode.RightControl then", "if Key.KeyCode == Enum.KeyCode.RightControl or Key.KeyCode == Enum.KeyCode.RightShift then", 1)
+Source = Source:gsub("if %(not Gpe%) then", "if not Gpe and not UserInputService:GetFocusedTextBox() then", 1)
+Source = Source:gsub("math%.max%(48, math%.floor%(%(Available / TabCount%) %+ 0%.5%)%)", "math.max(1, math.floor(Available / TabCount))", 1)
+local Chunk, Failure = loadstring(Source, "AscendiaWally")
+assert(Chunk, Failure)
+Suite.Library = Chunk()
+local Library = Suite.Library
+local Window = Library:CreateWindow("Ascendia Online", {itemspacing = 2, persistwindow = false, usehiddengui = true, togglestyle = "checkmark"})
+Library.RootGui.Name = "AscendiaSuite"
+Library.RootGui.ResetOnSpawn = false
+Library.RootGui.DisplayOrder = 1000000
+Library.RootGui.ScreenInsets = Enum.ScreenInsets.CoreUISafeInsets
+local Main = Window:Tab("Main")
+local Tests = Window:Tab("Tests")
+local Misc = Window:Tab("Misc")
+for _, Row in {
+	{"Aura", "Kill aura (equipped weapon)", Main}, {"Quest", "Quest autofarm", Main}, {"Faster", "Test faster attacks", Tests}, {"Extended", "Test extended melee range", Tests},
+	{"Multi", "Test multi-target melee", Tests}, {"Ranged", "Test ranged aura", Tests}, {"Silent", "Test silent aim", Tests}, {"Stamina", "Test infinite stamina (local gates)", Tests}
+} do
+	local Key, Label, Tab = table.unpack(Row)
+	Suite.Flags[Key] = false
+	Suite.Controls[Key] = Tab:Toggle(Label, {location = Suite.Flags, flag = Key, default = false}, function()
+		Suite.Target, Suite.ShotPart = nil, nil
+	end)
+end
+Main:Section("Quest selection")
+Suite.Controls.QuestChoice = Main:Dropdown("Quest", {flag = "QuestChoice", list = {"Automatic"}}, function(Value)
+	if not Suite.CatalogApplied then return end
+	Suite.Settings.Quest = Value
+	Suite.FarmTarget, Suite.FarmMob = nil, nil
+	Suite.SaveAt = os.clock() + 0.5
+end)
+Suite.Controls.TravelSpeed = Main:Slider("Travel speed (studs/sec)", {location = Suite.Settings, flag = "TravelSpeed", default = Suite.Settings.TravelSpeed, min = 5, max = 50, precise = true, step = 1, decimals = 0}, function() Suite.SaveAt = os.clock() + 0.5 end)
+Main:Label("Uses your equipped weapon. Combat quests on the current floor only; existing quests are kept. Ranged farming uses native ammo and projectiles.", {height = 65, textSize = 11})
+Suite.Labels.Combat = Main:Label(Suite.CombatStatus, {height = 45, textSize = 11})
+Suite.Labels.Farm = Main:Label(Suite.FarmStatus, {height = 65, textSize = 11})
+Tests:Section("Experimental settings")
+for _, Row in {
+	{"SpeedMultiplier", "Attack speed multiplier", 1, 3, 0.1, 1}, {"MeleeRange", "Melee range (studs)", 5, 60, 1, 0}, {"MaxTargets", "Maximum melee targets", 1, 32, 1, 0},
+	{"Fov", "Silent aim circle radius", 30, 500, 1, 0}, {"HeadChance", "Head targeting chance %", 0, 100, 1, 0}
+} do
+	local Key, Label, Minimum, Maximum, Step, Decimals = table.unpack(Row)
+	Suite.Controls[Key] = Tests:Slider(Label, {location = Suite.Settings, flag = Key, default = Suite.Settings[Key], min = Minimum, max = Maximum, step = Step, decimals = Decimals, precise = true}, function() Suite.SaveAt = os.clock() + 0.5 end)
+end
+Tests:Toggle("Silent aim: include enemy players", {location = Suite.Settings, flag = "AimPlayers", default = Suite.Settings.AimPlayers}, function() Suite.SaveAt = os.clock() + 0.5 end)
+Tests:Label("Ranged test uses full projectile range; normal aura keeps native acquisition limits. Speed/range/multi-target and stamina need server confirmation. Silent aim keeps the camera unchanged and uses weapon speed/gravity.", {height = 95, textSize = 11})
+Suite.Labels.Tests = Tests:Label("No test requests yet", {height = 100, textSize = 11})
+Suite.Labels.Status = Misc:Label(Suite.Status, {height = 75, textSize = 11})
+Misc:Button("Copy diagnostics", function()
+	local Character = Player.Character
+	local Text = "Ascendia " .. Suite.Version .. "\n" .. Suite.Status .. "\n" .. Suite.CombatStatus .. "\n" .. Suite.FarmStatus .. "\nWeapon: " .. tostring(Suite.WeaponName) .. "\nCounts: " .. HttpService:JSONEncode(Suite.Counts) .. "\nLast reply: " .. Suite.LastReply .. "\nAim: " .. HttpService:JSONEncode(Suite.LastAim or {}) .. "\nStamina (local): " .. tostring(Character and Character:GetAttribute("Stamina")) .. "/" .. tostring(Character and Character:GetAttribute("MaxStamina")) .. "\nFailures: " .. HttpService:JSONEncode(Suite.Failures) .. "\nHP decreases are observed replication, not attribution. Server bypasses have not been verified."
+	if setclipboard then setclipboard(Text) else print(Text) end
+end)
+Misc:Button("Stop all", function() for Key in Suite.Flags do Suite.Controls[Key]:Set(false) end end)
+Misc:Button("Unload", function() Suite:Destroy() end)
+Misc:Label("Right Shift / Right Control toggles this window. Settings save where file APIs are supported. Automation always starts off.", {height = 65, textSize = 11})
+Suite.Overlay = Instance.new("ScreenGui")
+Suite.Overlay.Name = "AscendiaOverlay"
+Suite.Overlay.IgnoreGuiInset = true
+Suite.Overlay.ResetOnSpawn = false
+Suite.Overlay.DisplayOrder = 999999
+Suite.Overlay.Parent = Library.RootGui.Parent
+Suite.Circle = Instance.new("Frame")
+Suite.Circle.AnchorPoint = Vector2.new(0.5, 0.5)
+Suite.Circle.BackgroundTransparency = 1
+Suite.Circle.Visible = false
+Suite.Circle.Parent = Suite.Overlay
+local Corner = Instance.new("UICorner")
+Corner.CornerRadius = UDim.new(1, 0)
+Corner.Parent = Suite.Circle
+local Stroke = Instance.new("UIStroke")
+Stroke.Color = Color3.new(1, 1, 1)
+Stroke.Transparency = 0.25
+Stroke.Parent = Suite.Circle
+local Open = Instance.new("TextButton")
+Open.Name = "Open"
+Open.Text = "Ascendia"
+Open.Size = UDim2.fromOffset(88, 30)
+Open.Position = UDim2.new(1, -96, 0, 60)
+Open.BackgroundColor3 = Color3.fromRGB(24, 27, 34)
+Open.TextColor3 = Color3.new(1, 1, 1)
+Open.Parent = Suite.Overlay
+table.insert(Suite.Connections, Open.Activated:Connect(function()
+	if setthreadidentity then setthreadidentity(8) end
+	Library.NativeToggleInput({KeyCode = Enum.KeyCode.RightControl}, false)
+end))
+local NextUi = 0
+table.insert(Suite.Connections, RunService.RenderStepped:Connect(function()
+	if Suite.Dead then return end
+	if setthreadidentity then setthreadidentity(8) end
+	local Mouse = UserInputService:GetMouseLocation()
+	Suite.Circle.Visible = Suite.Flags.Silent and Suite.Ready == true
+	Suite.Circle.Size = UDim2.fromOffset(Suite.Settings.Fov * 2, Suite.Settings.Fov * 2)
+	Suite.Circle.Position = UDim2.fromOffset(Mouse.X, Mouse.Y)
+	Open.Visible = UserInputService.PreferredInput == Enum.PreferredInput.Touch
+	if os.clock() < NextUi then return end
+	NextUi = os.clock() + 0.25
+	if Suite.Catalog and not Suite.CatalogApplied then
+		Suite.Controls.QuestChoice:Refresh(Suite.Catalog)
+		Suite.Controls.QuestChoice:Set(Suite.Settings.Quest, false)
+		Suite.CatalogApplied = true
+	end
+	Suite.Labels.Combat:Refresh(Suite.CombatStatus)
+	Suite.Labels.Farm:Refresh(Suite.FarmStatus)
+	Suite.Labels.Status:Refresh(Suite.Status .. (next(Suite.Failures) and "\n" .. HttpService:JSONEncode(Suite.Failures) or ""))
+	local Counts = Suite.Counts
+	Suite.Labels.Tests:Refresh("Use sent " .. Counts.UseSent .. " · allowed " .. Counts.Allowed .. " · declined " .. Counts.Rejected .. "\nHit reports " .. Counts.HitSent .. " · replies " .. Counts.HitReplies .. "\nObserved HP decreases " .. Counts.HpDecreases .. "\n" .. Suite.LastReply)
+end))
+
+table.insert(Suite.Connections, RunService.PreSimulation:Connect(function(Delta)
+	if setthreadidentity then setthreadidentity(2) end
+	local Success, Failure = pcall(Suite.StepTravel, Suite, Delta)
+	if not Success then Suite.Failures.Movement = tostring(Failure); Suite:StopTravel() end
+end))
+task.spawn(function()
+	if setthreadidentity then setthreadidentity(2) end
+	local Success, Failure = pcall(Suite.Initialize, Suite)
+	if Suite.Dead then return end
+	if not Success then
+		Suite.Ready = false
+		Suite.Status = "Native initialization failed; re-execute after the game finishes loading"
+		Suite.Failures.Initialize = tostring(Failure)
+		for _, Hook in Suite.Hooks do if Hook.Object[Hook.Key] == Hook.Wrapper then Hook.Object[Hook.Key] = Hook.Previous end end
+		table.clear(Suite.Hooks)
+		return
+	end
+	local NextFarm, NextWorld = 0, 0
+	while not Suite.Dead and Environment.AscendiaSuite == Suite do
+		if setthreadidentity then setthreadidentity(2) end
+		local TickOk, TickFailure = pcall(function()
+			if os.clock() >= NextWorld then
+				NextWorld = os.clock() + 1
+				local Alive = workspace:FindFirstChild("Alive")
+				if Alive ~= Suite.Alive then
+					if Suite.Added then Suite.Added:Disconnect() end
+					if Suite.Removed then Suite.Removed:Disconnect() end
+					Suite.Alive = Alive
+					table.clear(Suite.Mobs)
+					if Alive then
+						for _, Object in Alive:GetDescendants() do Suite:Track(Object) end
+						Suite.Added = Alive.DescendantAdded:Connect(function(Object) Suite:Track(Object) end)
+						Suite.Removed = Alive.DescendantRemoving:Connect(function(Object) Suite.Mobs[Object] = nil end)
+						table.insert(Suite.Connections, Suite.Added)
+						table.insert(Suite.Connections, Suite.Removed)
+					end
+				end
+			end
+			Suite:Weapon()
+			Suite:UpdateOwnership()
+			if os.clock() >= NextFarm then NextFarm = os.clock() + 0.25; Suite:QuestStep() end
+			Suite:Attack()
+			if Suite.SaveAt and os.clock() >= Suite.SaveAt then Suite:Save() end
+		end)
+		if not TickOk then Suite.Failures.Worker = tostring(TickFailure); Suite:StopTravel() end
+		task.wait(0.05)
+	end
+end)

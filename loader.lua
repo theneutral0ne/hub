@@ -3,6 +3,10 @@ if not game:IsLoaded() then
 end
 
 local Games = {
+	[10766075166] = {
+		Path = "games/ascendia-online.lua",
+		Places = {[99739404483021] = true}
+	},
 	[10773025436] = {
 		Path = "games/link-start.lua",
 		Places = {[126607615038559] = true}
