@@ -10,11 +10,11 @@ local Player = Players.LocalPlayer
 local Previous = Environment.AscendiaSuite
 if Previous then Previous:Destroy() end
 local Suite = {
-	Version = "1.11.0", Flags = {}, Settings = {Quest = "Automatic", FarmDepth = 6.5, TravelSpeed = 20, SpeedMultiplier = 1, MeleeRange = 25, RangedSpeedMultiplier = 1, FarmBuffs = true},
+	Version = "1.12.0", Flags = {}, Settings = {Quest = "Automatic", FarmDepth = 6.5, TravelSpeed = 20, SpeedMultiplier = 1, MeleeRange = 25, RangedSpeedMultiplier = 1, FarmBuffs = true},
 	Native = {}, Hooks = {}, Connections = {}, Attributes = {}, Mobs = {}, Controls = {}, Labels = {}, Visited = {}, QuestChoices = {}, Failures = {}, QuestBackoff = {}, QuestReceipts = {}, Rates = {Sent = {}, Allowed = {}, Hits = {}},
 	Counts = {UseSent = 0, Allowed = 0, Rejected = 0, FireSent = 0, HitSent = 0, HitReplies = 0, ExplicitHitAccepts = 0, HpDecreases = 0, Redirected = 0, Queries = 0, DashBypasses = 0, DashSent = 0, DashAllowed = 0, DashRejected = 0, UseAttempts = 0, LocalGates = 0},
 	Chests = {}, Buffs = Previous and Previous.Buffs or {}, ChestStatus = "Chest collection off", BuffStatus = "Farm buffs off",
-	BossTimers = {}, BossProfiles = {}, BossCleared = {}, BossAreas = {}, BossBackoff = {}, QuestRemovals = {}, RootHalls = {}, TowerChecks = {},
+	BossTimers = {}, BossProfiles = {}, BossCleared = {}, BossAreas = {}, BossBackoff = {}, QuestRemovals = {}, RootHalls = {}, TowerChecks = {}, TowerMobs = {},
 	Status = "Loading native systems", CombatStatus = "Combat off", FarmStatus = "Farm off", LastReply = "None", NextAttack = 0, NextQuest = 0, NextEquip = 0,
 	SettingsFile = "ascendia-settings-" .. game.PlaceId .. "-" .. Player.UserId .. ".json"
 }
@@ -285,6 +285,16 @@ end
 function Suite.FarmPosition(Self, Target)
 	local TargetRoot = Self:Hostile(Target)
 	if not TargetRoot or not Self.Profile then return end
+	if Self.Flags.Quest and Self.TowerMobs[Target:GetAttribute("MobType")] then
+		if Player:GetAttribute("InDungeon") ~= "RootHalls" then return nil, "Tower quests require native Root Halls entry" end
+		local Empty, Reason = Self:TowerEmpty()
+		if not Empty then return nil, Reason end
+		local Copy = Self.RootHalls.Copy
+		if not Copy or not Copy:IsDescendantOf(workspace) then return nil, "Root Halls copy has not loaded" end
+		local Frame, Size = Copy:GetBoundingBox()
+		local Point = Frame:PointToObjectSpace(TargetRoot.Position)
+		if math.abs(Point.X) > Size.X / 2 + 4 or math.abs(Point.Y) > Size.Y / 2 + 4 or math.abs(Point.Z) > Size.Z / 2 + 4 then return nil, "Target is outside the entered Root Halls copy" end
+	end
 	local Box = Target:FindFirstChild("Hurtbox")
 	if not Box or not Box:IsA("BasePart") then Box = TargetRoot end
 	local Half = Box.Size / 2
@@ -374,7 +384,7 @@ function Suite.StepTravel(Self, Delta)
 	if not Travel then return end
 	local Entry = Self.RootHalls
 	if Entry.Action then
-		if not Self.Flags.Boss or Player.Character ~= Entry.Character or Travel.Humanoid.Health <= 0 or Self.Dead then Self:CancelRootHalls(); Self:StopTravel(false); return end
+		if not (Self.Flags.Boss or Self.Flags.Quest and (Entry.QuestMob or Entry.Action == "Leave" and Entry.Leaving)) or Player.Character ~= Entry.Character or Travel.Humanoid.Health <= 0 or Self.Dead then Self:CancelRootHalls(); Self:StopTravel(false); return end
 		if Player:GetAttribute("PortalAt") ~= Entry.PortalAt or Player:GetAttribute("InDungeon") ~= Entry.Dungeon then Self:StopTravel(false) end
 		return
 	end
@@ -617,6 +627,7 @@ function Suite.AttackRates(Self)
 end
 
 function Suite.Attack(Self)
+	if Self.RootHalls.QuestMob and not Self:TowerEmpty() then Self.Target, Self.ShotPart = nil, nil; Self.CombatStatus = Self.TowerQuestStatus; return end
 	if Self.RootHalls.Busy then Self.Target, Self.ShotPart = nil, nil; Self.CombatStatus = "Waiting for Root Halls travel or arrival"; return end
 	local Character, Root, Humanoid = Self:Character()
 	if Self.ChestTarget then Self.Target = nil; Self.CombatStatus = "Collecting owned chest"; return end
@@ -708,6 +719,7 @@ function Suite.Initialize(Self)
 	Self.Native.RequestClass = require(RequestModule)
 	if Self.Dead then return end
 	local Quests = Self.Native.Quests
+	for _, Mob in Quests.Boards.RootHalls and Quests.Boards.RootHalls.Mobs or {} do Self.TowerMobs[Mob] = true end
 	for Id, Definition in Quests.Definitions do
 		if Definition.Enabled ~= false and not Definition.Miniboss and Definition.Objective.Kind == "Defeat" and Quests.OnThisFloor(Id) and not Self:BossProfile(Definition.Objective.Mob) then
 			Self.QuestChoices[Definition.Name] = Id
@@ -768,6 +780,7 @@ function Suite.InstallHooks(Self)
 	local OriginalQuery = Hitbox.Spawn
 	local QueryWrapper = function(Character, Config, ...)
 		if Self.Dead or Character ~= Player.Character or not Self:CanAct() or not Self.Profile or Self.Profile.Projectile or not Self.NativeUntil or os.clock() > Self.NativeUntil or not (Self.Flags.Aura or (Self.Flags.Quest or Self.Flags.Boss)) or type(Config) ~= "table" or Config.debugDuration ~= 0.3 then return OriginalQuery(Character, Config, ...) end
+		if Self.RootHalls.QuestMob and not Self:TowerEmpty() then return {} end
 		Self.Counts.Queries += 1
 		local Range = Self:Reach()
 		local Query = table.clone(Config)
@@ -904,7 +917,7 @@ function Suite.BossChoice(Self, Root)
 	for Model in Self.Mobs do
 		local Part = Self:Hostile(Model)
 		local Mob = Model:GetAttribute("MobType")
-		local InRoom = not Inside or Mob == "Bramwell" and Room and Part and Part.Position.X >= Room[1] and Part.Position.X <= Room[3] and Part.Position.Z >= Room[2] and Part.Position.Z <= Room[4]
+		local InRoom = not Inside or Self.RootHalls.QuestMob and Mob ~= "Bramwell" or Mob == "Bramwell" and Room and Part and Part.Position.X >= Room[1] and Part.Position.X <= Room[3] and Part.Position.Z >= Room[2] and Part.Position.Z <= Room[4]
 		if Part and InRoom and Mob ~= "Lazy" and not (Mob == "Bramwell" and SkipBramwell) and Self:BossProfile(Mob) then
 			Known[Mob] = true
 			local Timer, Distance
@@ -931,7 +944,7 @@ function Suite.BossChoice(Self, Root)
 		if type(Mob) == "string" then Known[Mob] = true end
 		local Alive, Respawn = Timer:GetAttribute("Alive"), Timer:GetAttribute("RespawnAt") or 0
 		local Cleared = Self.BossCleared[Timer]
-		local InRoom = not Inside or Mob == "Bramwell" and Room and typeof(Position) == "Vector3" and Position.X >= Room[1] and Position.X <= Room[3] and Position.Z >= Room[2] and Position.Z <= Room[4]
+		local InRoom = not Inside or Self.RootHalls.QuestMob and Mob ~= "Bramwell" or Mob == "Bramwell" and Room and typeof(Position) == "Vector3" and Position.X >= Room[1] and Position.X <= Room[3] and Position.Z >= Room[2] and Position.Z <= Room[4]
 		local InArea = true
 		if Mob == "Bramwell" or Mob == "Vorgath" then
 			local Id = typeof(Position) == "Vector3" and Self.Native.Regions.At(Position)
@@ -958,7 +971,7 @@ function Suite.BossChoice(Self, Root)
 		local Mob = Area.Parent and Area.Parent.Name
 		local Visited = Self.Visited[Area]
 		local Point = Area.Value
-		local InRoom = not Inside or Mob == "Bramwell" and Room and Point.X >= Room[1] and Point.X <= Room[3] and Point.Z >= Room[2] and Point.Z <= Room[4]
+		local InRoom = not Inside or Self.RootHalls.QuestMob and Mob ~= "Bramwell" or Mob == "Bramwell" and Room and Point.X >= Room[1] and Point.X <= Room[3] and Point.Z >= Room[2] and Point.Z <= Room[4]
 		local InArea = true
 		if Mob == "Bramwell" or Mob == "Vorgath" then
 			local Id = Self.Native.Regions.At(Point)
@@ -1187,22 +1200,77 @@ function Suite.TowerOccupied(Self, Mob, Point, Target)
 	return Blocked, Reason
 end
 
+function Suite.TowerEmpty(Self)
+	local Time = os.clock()
+	local Check = Self.TowerQuestCheck or {}
+	if Check.At and Time < Check.At then return not Check.Blocked, Check.Reason end
+	local Halls = Self.Native.Regions.Get("RootHalls")
+	local Gate = Self.Native.Regions.Get("TowerGate")
+	if not Halls or not Halls.Box or not Gate or not Gate.Box then Self.TowerQuestStatus = "Tower bounds are unavailable · skipping tower quests"; return false, Self.TowerQuestStatus end
+	local Tower = workspace:FindFirstChild("TowerGrounds")
+	Tower = Tower and Tower:FindFirstChild("Tower")
+	local Frame, Size
+	if Tower and Tower:IsA("Model") and Tower:FindFirstChildWhichIsA("BasePart", true) then Frame, Size = Tower:GetBoundingBox() end
+	local Blocked, Reason = false, nil
+	for _, Other in Players:GetPlayers() do
+		if Other ~= Player then
+			local Name = Other.DisplayName or Other.Name or "Another player"
+			if Other:GetAttribute("InDungeon") == "RootHalls" then Blocked, Reason = true, Name .. " is in Root Halls"; break end
+			local Character = Other.Character
+			local Anchor
+			for _, Name in {"HumanoidRootPart", "Head", "UpperTorso", "Torso"} do
+				local Part = Character and Character:FindFirstChild(Name)
+				if Part and Part:IsA("BasePart") and Part:IsDescendantOf(workspace) then Anchor = Part; break end
+			end
+			if Anchor then
+				local Point = Anchor.Position
+				local Box = Halls and Halls.Box
+				local InHalls = Box and Point.X >= Box[1] and Point.X <= Box[3] and Point.Z >= Box[2] and Point.Z <= Box[4]
+				Box = Gate.Box
+				local InTower = Point.X >= Box[1] and Point.X <= Box[3] and Point.Z >= Box[2] and Point.Z <= Box[4]
+				if Frame then
+					local Local = Frame:PointToObjectSpace(Point)
+					InTower = InTower or math.abs(Local.X) <= Size.X / 2 + 2 and math.abs(Local.Z) <= Size.Z / 2 + 2 and math.abs(Local.Y) <= Size.Y / 2 + 6
+				end
+				if InHalls or InTower then Blocked, Reason = true, Name .. " is in the tower · skipping tower quests"; break end
+			elseif not Other:GetAttribute("InCreator") and not Other:GetAttribute("InSlotMenu") and not Other:GetAttribute("ChoosingSlot") then
+				Blocked, Reason = true, "Cannot confirm the tower is empty · " .. Name .. " has no loaded position"
+				break
+			end
+		end
+	end
+	if Blocked then Check.ClearAt, Check.WasBlocked = nil, true elseif Check.WasBlocked then
+		Check.ClearAt = Check.ClearAt or Time + 2
+		if Time < Check.ClearAt then Blocked, Reason = true, "Waiting for the tower to remain empty" else Check.ClearAt, Check.WasBlocked = nil, nil end
+	end
+	Check.At, Check.Blocked, Check.Reason = Time + 0.1, Blocked, Reason
+	Self.TowerQuestCheck, Self.TowerQuestStatus = Check, Reason or "No other player detected in the tower"
+	return not Blocked, Reason
+end
+
 function Suite.CancelRootHalls(Self)
 	local Entry = Self.RootHalls
 	if Entry.Action and (Player:GetAttribute("PortalAt") ~= Entry.PortalAt or Player:GetAttribute("InDungeon") ~= Entry.Dungeon) then Self:StopTravel(false) end
 	if Entry.Prompt then pcall(Entry.Prompt.InputHoldEnd, Entry.Prompt) end
+	if Entry.FloorAdded then Entry.FloorAdded:Disconnect() end
+	if Entry.FloorRemoved then Entry.FloorRemoved:Disconnect() end
+	for Part in Entry.Floors or {} do Self.Visited[Part] = nil end
+	Entry.Copy, Entry.Floors, Entry.FloorFolder, Entry.FloorAdded, Entry.FloorRemoved, Entry.BoardReady, Entry.QuestMob = nil, nil, nil, nil, nil, nil, nil
+	Entry.LoadUntil, Entry.SearchUntil = nil, nil
 	Entry.Prompt, Entry.Action, Entry.Busy, Entry.Character, Entry.Room = nil, nil, nil, nil, nil
 end
 
-function Suite.RootHallsStep(Self, Boss)
+function Suite.RootHallsStep(Self, Boss, QuestMob)
 	local Entry = Self.RootHalls
-	if not Self.Flags.Boss or Self.Native.Quests.Floor ~= 1 then Self:CancelRootHalls(); return false end
+	if not (Self.Flags.Boss or Self.Flags.Quest and (QuestMob or Entry.QuestMob or Entry.Leaving)) or Self.Native.Quests.Floor ~= 1 then Self:CancelRootHalls(); return false end
 	local Character, Root = Self:Character()
 	local Inside = Player:GetAttribute("InDungeon") == "RootHalls"
 	local Time = os.clock()
 	if Entry.Action then
 		if Character ~= Entry.Character then Self:CancelRootHalls(); Entry.Next = Time + 5; return false end
 		local Changed = Player:GetAttribute("PortalAt") ~= Entry.PortalAt or Player:GetAttribute("InDungeon") ~= Entry.Dungeon
+		if not (Entry.QuestMob and Self.Flags.Quest or not Entry.QuestMob and (Self.Flags.Boss or Self.Flags.Quest and Entry.Action == "Leave" and Entry.Leaving)) then Self:CancelRootHalls(); return false end
+		if Entry.QuestMob and Entry.Action == "Enter" and not Changed and Time < Entry.HoldUntil and not Self:TowerEmpty() then Self:CancelRootHalls(); Self.FarmStatus = Self.TowerQuestStatus; return false end
 		if Entry.Prompt and (Changed or Time >= Entry.HoldUntil or not Entry.Prompt.Parent or not Entry.Prompt.Enabled) then
 			pcall(Entry.Prompt.InputHoldEnd, Entry.Prompt)
 			Entry.Prompt = nil
@@ -1210,13 +1278,15 @@ function Suite.RootHallsStep(Self, Boss)
 		if Changed then Self:StopTravel(false) end
 		if Changed and Inside == (Entry.Action == "Enter") and Player:GetAttribute("PortalArrived") ~= Entry.Arrived then
 			local Entered = Entry.Action == "Enter"
+			local Quest = Entry.QuestMob
 			Self:CancelRootHalls()
+			Entry.QuestMob = Entered and Quest or nil
 			Entry.InsideAt, Entry.ExitPoint, Entry.Target = Entered and Time or nil, Entered and Root.Position or nil, nil
 			Entry.Leaving, Entry.SearchUntil, Entry.Skipped = nil, nil, nil
 			if not Entered then Entry.Next = Time + 30 end
 			Self.BossFocus, Self.FarmTarget, Self.Target = nil, nil, nil
 			Self.Failures.RootHalls = nil
-			Self.FarmStatus = Entered and "Root Halls arrival confirmed · loading Bramwell" or "Root Halls exit confirmed · resuming other farms"
+			Self.FarmStatus = Entered and (Quest and "Root Halls arrival confirmed · loading tower quests" or "Root Halls arrival confirmed · loading Bramwell") or "Root Halls exit confirmed · resuming other farms"
 			return true
 		end
 		if Time >= Entry.Until then
@@ -1235,6 +1305,17 @@ function Suite.RootHallsStep(Self, Boss)
 		return true
 	end
 	Entry.Busy = false
+	if QuestMob then Entry.QuestMob = QuestMob
+	elseif Boss then
+		if Inside and Entry.QuestMob and Boss.Mob ~= "Bramwell" then Entry.Leaving = true end
+		Entry.QuestMob = nil
+	elseif Entry.QuestMob then
+		if Inside then Entry.Leaving = true else Entry.QuestMob = nil end
+	end
+	if Entry.QuestMob and not Self:TowerEmpty() then
+		Self.FarmTarget, Self.Target, Self.ShotPart = nil, nil, nil
+		if Inside then Entry.Leaving = true else Self:CancelRootHalls(); Self:Hold(); Self.FarmStatus = Self.TowerQuestStatus; return true end
+	end
 	if Inside then
 		if not Entry.InsideAt then Entry.Cleared = nil end
 		Entry.InsideAt = Entry.InsideAt or Time
@@ -1250,65 +1331,104 @@ function Suite.RootHallsStep(Self, Boss)
 				end
 			end
 		end
-		if Entry.Target and Entry.Target.Health <= 0 then Entry.Cleared, Entry.Leaving = true, true end
-		if Entry.Room and not Entry.Leaving then
-			local Box = Entry.Room.Box
-			local Model = Boss and Boss.Mob == "Bramwell" and Boss.Model or Entry.Target and Entry.Target.Parent
-			if not Model then
-				for Candidate in Self.Mobs do
-					local Part = Self:Hostile(Candidate)
-					if Part and Candidate:GetAttribute("MobType") == "Bramwell" and Part.Position.X >= Box[1] and Part.Position.X <= Box[3] and Part.Position.Z >= Box[2] and Part.Position.Z <= Box[4] then Model = Candidate; break end
+		if Entry.QuestMob and not Entry.Leaving then
+			local Copy = Entry.Copy
+			if not Copy or not Copy:IsDescendantOf(workspace) then
+				Copy, Entry.BoardReady = nil, nil
+				local Dungeons = workspace:FindFirstChild("Dungeons")
+				local Distance
+				for _, Model in Dungeons and Dungeons:GetChildren() or {} do
+					if Model:IsA("Model") then
+						local Cost = (Model:GetPivot().Position - Entry.ExitPoint).Magnitude
+						if not Distance or Cost < Distance then Copy, Distance = Model, Cost end
+					end
+				end
+				Entry.Copy = Copy
+			end
+			local Floors = Copy and Copy:FindFirstChild("Floors")
+			if Floors ~= Entry.FloorFolder then
+				if Entry.FloorAdded then Entry.FloorAdded:Disconnect() end
+				if Entry.FloorRemoved then Entry.FloorRemoved:Disconnect() end
+				for Part in Entry.Floors or {} do Self.Visited[Part] = nil end
+				Entry.FloorFolder, Entry.Floors = Floors, {}
+				if Floors then
+					local Parts = Entry.Floors
+					for _, Part in Floors:GetDescendants() do if Part:IsA("BasePart") then Entry.Floors[Part] = true end end
+					Entry.FloorAdded = Floors.DescendantAdded:Connect(function(Part) if Part:IsA("BasePart") then Parts[Part] = true end end)
+					Entry.FloorRemoved = Floors.DescendantRemoving:Connect(function(Part) Parts[Part], Self.Visited[Part] = nil, nil end)
 				end
 			end
-			local Part = Model and Model:FindFirstChild("HumanoidRootPart")
-			local Retry = Self.BossBackoff.Bramwell
-			local Blocked, Reason
-			if Retry then Blocked, Reason = true, Retry.Reason elseif Part then Blocked, Reason = Self:TowerOccupied("Bramwell", Part.Position, Model) end
-			if Blocked then
-				Entry.Leaving, Entry.Skipped, Entry.SearchUntil = true, true, nil
-				Self.BossBackoff.Bramwell = {Until = Time + 3, Reason = Reason}
-				Self.BossFocus, Self.FarmTarget, Self.Target, Self.ShotPart = nil, nil, nil, nil
-				Self.TowerStatus = "Skipping Bramwell · " .. Reason
-			end
-		end
-		if not Entry.Leaving and Boss and Boss.Mob == "Bramwell" and Boss.Model then
-			local Point, Box = Boss.Position, Entry.Room and Entry.Room.Box
-			if not Box or Point.X >= Box[1] and Point.X <= Box[3] and Point.Z >= Box[2] and Point.Z <= Box[4] then Entry.Target = Boss.Model:FindFirstChildOfClass("Humanoid"); return false end
-		end
-		if not Entry.Leaving then
-			local Point, Distance
-			local Areas = ReplicatedStorage:FindFirstChild("QuestAreas")
-			Areas = Areas and Areas:FindFirstChild("Bramwell")
-			for _, Area in Areas and Areas:GetChildren() or {} do
-				if Area:IsA("Vector3Value") then
-					local Cost = (Area.Value - Root.Position).Magnitude
-					if not Distance or Cost < Distance then Point, Distance = Area.Value, Cost end
-				end
-			end
-			if not Point and Entry.Room then
-				local Region, Box = Entry.Room, Entry.Room.Box
-				Point = Vector3.new((Box[1] + Box[3]) / 2, (Region.YMin + Region.YMax) / 2, (Box[2] + Box[4]) / 2)
-			end
-			if Point then
-				Self:Stream(Point)
-				local Arrived = Self:Scout(Point, true)
-				if Arrived and not Entry.SearchUntil then Entry.SearchUntil = Time + 12 end
-			else
-				Self:Hold()
-				Entry.SearchUntil = Entry.SearchUntil or Time + 12
-			end
-			if not Entry.SearchUntil or Time < Entry.SearchUntil then
-				Entry.Busy, Self.BossFocus = true, nil
-				Self.FarmStatus = "Loading Bramwell's Hollow · waiting for the live boss"
-				return true
-			end
+			local Board = Copy and Copy:FindFirstChild("QuestBoard")
+			if Board and Board:IsA("Model") and Board:GetAttribute("BoardId") == "RootHalls" and Board:FindFirstChildWhichIsA("BasePart", true) then Entry.BoardReady, Entry.LoadUntil = true, nil; Self.BoardSeeds.RootHalls = Board:GetBoundingBox().Position end
+			if Entry.BoardReady then Entry.Target = nil; return false end
+			Self:Stream(Copy and Copy:GetPivot().Position or Entry.ExitPoint)
+			Self:Hold()
+			Entry.LoadUntil = Entry.LoadUntil or Time + 12
+			if Time < Entry.LoadUntil then Entry.Busy = true; Self.FarmStatus = "Loading the entered copy's Root Halls quest board"; return true end
 			Entry.Leaving = true
-			Self.Failures.RootHalls = "No live Bramwell appeared at the loaded boss area; returning through the exit"
+			Self.Failures.RootHalls = "Root Halls quest board did not load; returning through the native exit"
+		end
+		if not Entry.QuestMob then
+			if Entry.Target and Entry.Target.Health <= 0 then Entry.Cleared, Entry.Leaving = true, true end
+			if Entry.Room and not Entry.Leaving then
+				local Box = Entry.Room.Box
+				local Model = Boss and Boss.Mob == "Bramwell" and Boss.Model or Entry.Target and Entry.Target.Parent
+				if not Model then
+					for Candidate in Self.Mobs do
+						local Part = Self:Hostile(Candidate)
+						if Part and Candidate:GetAttribute("MobType") == "Bramwell" and Part.Position.X >= Box[1] and Part.Position.X <= Box[3] and Part.Position.Z >= Box[2] and Part.Position.Z <= Box[4] then Model = Candidate; break end
+					end
+				end
+				local Part = Model and Model:FindFirstChild("HumanoidRootPart")
+				local Retry = Self.BossBackoff.Bramwell
+				local Blocked, Reason
+				if Retry then Blocked, Reason = true, Retry.Reason elseif Part then Blocked, Reason = Self:TowerOccupied("Bramwell", Part.Position, Model) end
+				if Blocked then
+					Entry.Leaving, Entry.Skipped, Entry.SearchUntil = true, true, nil
+					Self.BossBackoff.Bramwell = {Until = Time + 3, Reason = Reason}
+					Self.BossFocus, Self.FarmTarget, Self.Target, Self.ShotPart = nil, nil, nil, nil
+					Self.TowerStatus = "Skipping Bramwell · " .. Reason
+				end
+			end
+			if not Entry.Leaving and Boss and Boss.Mob == "Bramwell" and Boss.Model then
+				local Point, Box = Boss.Position, Entry.Room and Entry.Room.Box
+				if not Box or Point.X >= Box[1] and Point.X <= Box[3] and Point.Z >= Box[2] and Point.Z <= Box[4] then Entry.Target = Boss.Model:FindFirstChildOfClass("Humanoid"); return false end
+			end
+			if not Entry.Leaving then
+				local Point, Distance
+				local Areas = ReplicatedStorage:FindFirstChild("QuestAreas")
+				Areas = Areas and Areas:FindFirstChild("Bramwell")
+				for _, Area in Areas and Areas:GetChildren() or {} do
+					if Area:IsA("Vector3Value") then
+						local Cost = (Area.Value - Root.Position).Magnitude
+						if not Distance or Cost < Distance then Point, Distance = Area.Value, Cost end
+					end
+				end
+				if not Point and Entry.Room then
+					local Region, Box = Entry.Room, Entry.Room.Box
+					Point = Vector3.new((Box[1] + Box[3]) / 2, (Region.YMin + Region.YMax) / 2, (Box[2] + Box[4]) / 2)
+				end
+				if Point then
+					Self:Stream(Point)
+					local Arrived = Self:Scout(Point, true)
+					if Arrived and not Entry.SearchUntil then Entry.SearchUntil = Time + 12 end
+				else
+					Self:Hold()
+					Entry.SearchUntil = Entry.SearchUntil or Time + 12
+				end
+				if not Entry.SearchUntil or Time < Entry.SearchUntil then
+					Entry.Busy, Self.BossFocus = true, nil
+					Self.FarmStatus = "Loading Bramwell's Hollow · waiting for the live boss"
+					return true
+				end
+				Entry.Leaving = true
+				Self.Failures.RootHalls = "No live Bramwell appeared at the loaded boss area; returning through the exit"
+			end
 		end
 	else
 		Entry.InsideAt, Entry.ExitPoint, Entry.Target, Entry.Leaving, Entry.Skipped = nil, nil, nil, nil, nil
 		Entry.Room = nil
-		if Player:GetAttribute("InDungeon") ~= nil or Player:GetAttribute("InVespera") ~= nil or (Entry.Next or 0) > Time or Entry.Cleared or Self.BossBackoff.Bramwell or Boss and Boss.Mob ~= "Bramwell" then return false end
+		if Player:GetAttribute("InDungeon") ~= nil or Player:GetAttribute("InVespera") ~= nil or (Entry.Next or 0) > Time or not Entry.QuestMob and (Entry.Cleared or Self.BossBackoff.Bramwell or Boss and Boss.Mob ~= "Bramwell") then return false end
 	end
 	if Inside and Entry.Leaving and (Entry.Next or 0) > Time then Entry.Busy = true; Self:Hold(); Self.FarmStatus = "Waiting to retry the Root Halls exit"; return true end
 	Entry.Busy = true
@@ -1392,7 +1512,8 @@ function Suite.QuestStep(Self)
 	if not Active then Self:Hold(); Self.FarmStatus = "Waiting for replicated quest data"; return end
 	local Boss = Self.Flags.Boss and Self:BossChoice(Root) or nil
 	Self.BossFocus = Boss
-	if not Self.QuestPending and Self:RootHallsStep(Boss) then return end
+	local Inside = Player:GetAttribute("InDungeon") == "RootHalls"
+	if not Self.QuestPending and (Boss or Self.RootHalls.Action or Self.RootHalls.Leaving or Inside and not Self.RootHalls.QuestMob) and Self:RootHallsStep(Boss, Self.RootHalls.Action and Self.RootHalls.QuestMob or nil) then return end
 	if not Boss and not Self.Flags.Quest then Self:Hold(); Self.FarmStatus = Self.TowerStatus or "Boss farm waiting for an available boss or miniboss"; return end
 	if Self.QuestPending then Self:Hold(); Self.FarmStatus = "Waiting for quest " .. (Self.QuestPending.Action == "Abandon" and "abandonment" or "acceptance"); return end
 	if Boss and Boss.Area then
@@ -1417,7 +1538,7 @@ function Suite.QuestStep(Self)
 		if Selected and Definition.Objective.Mob ~= Selected.Objective.Mob then return end
 		local Mob = Definition.Objective.Mob
 		local Group = Groups[Mob]
-		if not Group then Group = {Mob = Mob, Active = {}, Offers = {}, Rank = 0, Level = 0}; Groups[Mob] = Group end
+		if not Group then Group = {Mob = Mob, Tower = Self.TowerMobs[Mob] == true, Active = {}, Offers = {}, Rank = 0, Level = 0}; Groups[Mob] = Group end
 		local Rank = Ranks[Definition.Tier] or 0
 		local Row = {Id = Id, Definition = Definition, Board = BoardId, Point = Point, Rank = Rank}
 		table.insert(IsActive and Group.Active or Group.Offers, Row)
@@ -1436,7 +1557,7 @@ function Suite.QuestStep(Self)
 				local Frame = Model and Model:FindFirstChildWhichIsA("BasePart", true) and Model:GetBoundingBox()
 				local Point = Frame and Frame.Position or Self.BoardSeeds[BoardId]
 				if Frame then Self.BoardSeeds[BoardId] = Point end
-				if Point or Boss then
+					if Point or Boss or BoardId == "RootHalls" then
 					local Offers = table.clone(Quests.Offers(Window, BoardId))
 					if Boss then for _, Id in Quests.MinibossOffers(Quests.MinibossHour(workspace:GetServerTimeNow()), BoardId) do table.insert(Offers, Id) end end
 					for _, Id in Offers do
@@ -1457,19 +1578,38 @@ function Suite.QuestStep(Self)
 		end
 	end
 	local Best, Score
+	local TowerReason
 	for _, Group in Groups do
-		if Boss or Group.Safe or not Group.Known or Group.Unknown then
+		local Available = true
+		if Group.Tower then
+			local Empty, Reason = Self:TowerEmpty()
+			Available = Empty and (Inside or (Self.RootHalls.Next or 0) <= os.clock())
+			if not Available then TowerReason = Reason or "Tower entry is waiting to retry" end
+		end
+		if Available and (Boss or Group.Tower or Group.Safe or not Group.Known or Group.Unknown) then
 			local Value = Group.Rank * 100000000 + Group.Level * 10000 + math.min(#Group.Active, 3) * 100
 			if Self.BundleMob == Group.Mob and #Group.Active > 0 then Value += 500000 end
 			if not Score or Value > Score then Best, Score = Group, Value end
 		end
 	end
 	if not Best then
+		if Inside and Self.RootHalls.QuestMob and Self:RootHallsStep(nil) then return end
 		Self:Hold()
-		Self.FarmStatus = next(Groups) and "No enemy has a reachable, covered underground position" or Occupied >= Quests.MaxActive and "Quest slots full · existing quests kept" or "No eligible offered combat quest · refresh in " .. math.ceil(Quests.SecondsLeft(workspace:GetServerTimeNow())) .. "s"
+		Self.FarmStatus = TowerReason or (next(Groups) and "No enemy has a reachable, covered underground position" or Occupied >= Quests.MaxActive and "Quest slots full · existing quests kept" or "No eligible offered combat quest · refresh in " .. math.ceil(Quests.SecondsLeft(workspace:GetServerTimeNow())) .. "s")
 		return
 	end
 	Self.BundleMob = Best.Mob
+	if not Boss and (Best.Tower or Inside and Self.RootHalls.QuestMob) then
+		if Self:RootHallsStep(nil, Best.Tower and Best.Mob or nil) then return end
+		if Best.Tower then
+			local Board = Self.RootHalls.Copy and Self.RootHalls.Copy:FindFirstChild("QuestBoard")
+			if Board and Board:FindFirstChildWhichIsA("BasePart", true) then
+				Boards.RootHalls = Board
+				local Point = Board:GetBoundingBox().Position
+				for _, Offer in Best.Offers do if Offer.Board == "RootHalls" then Offer.Point = Point end end
+			end
+		end
+	end
 	table.sort(Best.Offers, function(Left, Right)
 		local ABlocked, BBlocked = (Self.QuestBackoff[Left.Id] or 0) > os.clock(), (Self.QuestBackoff[Right.Id] or 0) > os.clock()
 		if ABlocked ~= BBlocked then return not ABlocked end
@@ -1479,7 +1619,11 @@ function Suite.QuestStep(Self)
 	end)
 	local Offer = #Best.Active < Quests.MaxActive and Best.Offers[1] or nil
 	if Offer and (Boss or Occupied < Quests.MaxActive) then
-		if not Offer.Point then Self:Scout(Boss.Position, true); Self.FarmStatus = "Loading " .. Offer.Board .. " quest board before fighting " .. Boss.Mob; return end
+		if not Offer.Point then
+			if Boss then Self:Scout(Boss.Position, true) else Self:Hold() end
+			Self.FarmStatus = "Loading " .. Offer.Board .. " quest board"
+			return
+		end
 		local Nearest, Distance = Quests.NearestBoard(Root.Position)
 		local CloseBoard = Nearest and Boards[Nearest]
 		local Reach = Self.BoardDepth and Self.BoardDepth + 1 or Quests.BoardReach - 1
@@ -1526,24 +1670,34 @@ function Suite.QuestStep(Self)
 	if Boss then Self:Scout(Boss.Position, true); Self.FarmStatus = Boss.Mob .. " · " .. (PositionFailure or "loading boss spawn"); return end
 	local Areas = ReplicatedStorage:FindFirstChild("QuestAreas")
 	Areas = Areas and Areas:FindFirstChild(Best.Mob)
-	local Area, Cost
-	for _, Entry in Areas and Areas:GetChildren() or {} do
-		if Entry:IsA("Vector3Value") and (not Self.Visited[Entry] or os.clock() - Self.Visited[Entry] > 20) then
-			local Distance = (Entry.Value - Root.Position).Magnitude
-			if not Cost or Distance < Cost then Area, Cost = Entry, Distance end
+	local Spawns = Areas and Areas:GetChildren() or {}
+	if Best.Tower then for Part in Self.RootHalls.Floors or {} do table.insert(Spawns, Part) end end
+	local Area, Point, Cost
+	local Frame, Size
+	if Best.Tower and Self.RootHalls.Copy then Frame, Size = Self.RootHalls.Copy:GetBoundingBox() end
+	for _, Entry in Spawns do
+		if (Entry:IsA("Vector3Value") or Best.Tower and Entry:IsA("BasePart")) and (not Self.Visited[Entry] or os.clock() - Self.Visited[Entry] > 20) then
+			local Position = Entry:IsA("Vector3Value") and Entry.Value or Entry.Position + Vector3.new(0, (math.abs(Entry.CFrame.RightVector.Y) * Entry.Size.X + math.abs(Entry.CFrame.UpVector.Y) * Entry.Size.Y + math.abs(Entry.CFrame.LookVector.Y) * Entry.Size.Z) / 2 + 0.5, 0)
+			local Local = Frame and Frame:PointToObjectSpace(Position)
+			if not Best.Tower or Local and math.abs(Local.X) <= Size.X / 2 + 2 and math.abs(Local.Y) <= Size.Y / 2 + 2 and math.abs(Local.Z) <= Size.Z / 2 + 2 then
+				local Distance = (Position - Root.Position).Magnitude
+				if not Cost or Distance < Cost then Area, Point, Cost = Entry, Position, Distance end
+			end
 		end
 	end
 	if Area then
-		local Arrived, Ground = Self:Scout(Area.Value)
+		local Arrived, Ground = Self:Scout(Point, Best.Tower)
 		if Arrived then Self.Visited[Area] = os.clock() end
 		Self.FarmStatus = (Ground and "Searching " or "Loading terrain for ") .. Best.Mob .. " spawn area"
 	else
 		Self:Hold()
+		if Best.Tower and Self.RootHalls.Copy then Self:Stream(Self.RootHalls.Copy:GetPivot().Position) end
 		Self.FarmStatus = "Waiting for safe " .. Best.Mob .. " respawns or spawn areas"
 	end
 end
 
 function Suite.ChestStep(Self)
+	if Self.RootHalls.QuestMob and not Self:TowerEmpty() then Self.ChestTarget = nil; Self.ChestStatus = "Chest collection yielding to tower quest exit"; return false end
 	if Self.RootHalls.Busy then Self.ChestTarget = nil; Self.ChestStatus = "Chest collection waiting for Root Halls travel"; return false end
 	local Character, Root = Self:Character()
 	if not Self.Flags.Chests or not Self:CanAct(true) then
@@ -1714,9 +1868,9 @@ Main:Label("Attack speed multiplies your native buffed speed. 1x keeps normal ti
 Main:Section("Farming")
 Suite.Controls.FarmBuffs = Main:Toggle("Use Karma / Spine / Demon Mark", {location = Suite.Settings, flag = "FarmBuffs", default = Suite.Settings.FarmBuffs}, function() Suite.SaveAt = os.clock() + 0.5 end)
 Suite.Flags.Boss = false
-Suite.Controls.Boss = Main:Toggle("Boss farm", {location = Suite.Flags, flag = "Boss", default = false}, function() Suite:CancelRootHalls(); table.clear(Suite.BossBackoff); Suite.BossFocus, Suite.FarmTarget, Suite.FarmMob, Suite.Target = nil, nil, nil, nil end)
+Suite.Controls.Boss = Main:Toggle("Boss farm", {location = Suite.Flags, flag = "Boss", default = false}, function() if not Suite.RootHalls.QuestMob then Suite:CancelRootHalls() end; table.clear(Suite.BossBackoff); Suite.BossFocus, Suite.FarmTarget, Suite.FarmMob, Suite.Target = nil, nil, nil, nil end)
 Suite.Flags.Quest = false
-Suite.Controls.Quest = Main:Toggle("Quest autofarm", {location = Suite.Flags, flag = "Quest", default = false}, function() Suite.Target, Suite.ShotPart = nil, nil end)
+Suite.Controls.Quest = Main:Toggle("Quest autofarm", {location = Suite.Flags, flag = "Quest", default = false}, function() if not Suite.Flags.Quest and Suite.RootHalls.QuestMob then Suite:CancelRootHalls() end; Suite.Target, Suite.ShotPart = nil, nil end)
 Suite.Controls.QuestChoice = Main:Dropdown("Quest", {flag = "QuestChoice", list = {"Automatic"}}, function(Value)
 	if not Suite.CatalogApplied then return end
 	Suite.Settings.Quest = Value
@@ -1724,6 +1878,7 @@ Suite.Controls.QuestChoice = Main:Dropdown("Quest", {flag = "QuestChoice", list 
 	Suite.SaveAt = os.clock() + 0.5
 end)
 Main:Section("Shared farm settings")
+Main:Label("Tower quests require an empty tower across all levels. If occupancy cannot be verified, those quests are skipped. Automatic selection continues with other available quests.", {height = 75, textSize = 11})
 Suite.Controls.FarmDepth = Main:Slider("Farm depth (studs)", {location = Suite.Settings, flag = "FarmDepth", default = Suite.Settings.FarmDepth, min = 1, max = 50, precise = true, step = 0.5, decimals = 1}, function() Suite.SaveAt = os.clock() + 0.5 end)
 Suite.Controls.TravelSpeed = Main:Slider("Travel speed (studs/sec)", {location = Suite.Settings, flag = "TravelSpeed", default = Suite.Settings.TravelSpeed, min = 10, max = 350, precise = true, step = 1, decimals = 0}, function() Suite.SaveAt = os.clock() + 0.5 end)
 Main:Label("Vorgath and Bramwell use depth as height above their hitboxes. Loaded players are checked for head and camera sightlines through doorways and nearby levels; unloaded players are uncheckable. Blocked bosses are skipped and retried. Root Halls entry/exit is automatic. Lazy Golem is excluded.", {height = 135, textSize = 11})
@@ -1750,6 +1905,7 @@ Misc:Button("Copy diagnostics", function()
 	local Timing = Suite.Timing
 	local Text = "Ascendia " .. Suite.Version .. "\n" .. Suite.Status .. "\n" .. Suite.CombatStatus .. "\n" .. Suite.FarmStatus .. "\n" .. Suite:TravelInfo() .. "\nWeapon: " .. tostring(Suite.WeaponName) .. "\nNative swing interval: " .. tostring(Timing and Timing.Interval) .. "s; multiplier " .. Suite.Settings.SpeedMultiplier .. "x; active cadence " .. Suite:SpeedScale() .. "x\n" .. Suite.ChestStatus .. "\n" .. Suite.BuffStatus .. "\nRates (last 4s): " .. HttpService:JSONEncode(Suite:AttackRates()) .. "\nCounts: " .. HttpService:JSONEncode(Suite.Counts) .. "\nLast reply: " .. Suite.LastReply .. "\nAim: " .. HttpService:JSONEncode(Suite.LastAim or {}) .. "\nStamina: " .. tostring(Character and Character:GetAttribute("Stamina")) .. "/" .. tostring(Character and Character:GetAttribute("MaxStamina")) .. "\nFailures: " .. HttpService:JSONEncode(Suite.Failures) .. "\nHP decreases are observed replication, not attribution. Faster ranged attacks remain a test."
 	Text ..= "\nTower sight: " .. (Suite.TowerSightStatus or "Not checked") .. "\nTower skip: " .. (Suite.TowerStatus or "None")
+	Text ..= "\nTower quest occupancy: " .. (Suite.TowerQuestStatus or "Not checked")
 	if setclipboard then setclipboard(Text) else print(Text) end
 end)
 Misc:Button("Stop all", function() for Key in Suite.Flags do Suite.Controls[Key]:Set(false) end end)
